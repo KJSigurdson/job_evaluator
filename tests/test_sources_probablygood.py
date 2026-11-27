@@ -405,6 +405,8 @@ def test_fetch_raw_hits_bucketed_unions_and_dedupes_across_buckets(monkeypatch):
     def fake_algolia_post(url, *, headers, json, timeout=30):
         if "facets" in json:
             return _FakeHttpResponse({"nbHits": 3, "facets": {"tags_area.name": {"A": 2, "B": 2}}})
+        if "filters" in json:
+            return _FakeHttpResponse({"hits": [], "nbPages": 0})
         value = json["facetFilters"][0][0].split(":", 1)[1]
         if value == "A":
             return _FakeHttpResponse({"hits": [_bucket_hit("job-1"), _bucket_hit("job-2")], "nbPages": 1})
@@ -426,6 +428,8 @@ def test_fetch_raw_hits_bucketed_incomplete_when_union_undercounts_nb_hits(monke
     def fake_algolia_post(url, *, headers, json, timeout=30):
         if "facets" in json:
             return _FakeHttpResponse({"nbHits": 5, "facets": {"tags_area.name": {"A": 2}}})
+        if "filters" in json:
+            return _FakeHttpResponse({"hits": [], "nbPages": 0})
         return _FakeHttpResponse({"hits": [_bucket_hit("job-1"), _bucket_hit("job-2")], "nbPages": 1})
 
     monkeypatch.setattr(probablygood.httpx, "post", fake_algolia_post)
@@ -443,6 +447,8 @@ def test_fetch_raw_hits_bucketed_marks_incomplete_when_a_bucket_itself_hits_the_
     def fake_algolia_post(url, *, headers, json, timeout=30):
         if "facets" in json:
             return _FakeHttpResponse({"nbHits": 1000, "facets": {"tags_area.name": {"A": 1000}}})
+        if "filters" in json:
+            return _FakeHttpResponse({"hits": [], "nbPages": 0})
         return _FakeHttpResponse({"hits": [_bucket_hit(f"job-{i}") for i in range(1000)], "nbPages": 1})
 
     monkeypatch.setattr(probablygood.httpx, "post", fake_algolia_post)
@@ -469,3 +475,100 @@ def test_fetch_raw_hits_bucketed_falls_back_when_facet_has_no_values(monkeypatch
     assert result.nb_hits == 2
     assert result.complete is True
     assert result.bucket_sizes == {}
+
+
+# ---------------------------------------------------------------------------
+# Catch-all bucket — hits with no / unknown tags_area value
+# ---------------------------------------------------------------------------
+
+def _matches_filters(hit: dict, filters: str) -> bool:
+    """Minimal evaluator for the catch-all's `NOT tags_area.name:"X" AND ...`
+    syntax — mirrors Algolia semantics that a record lacking the attribute
+    matches every negative filter."""
+    import re as _re
+    excluded = {v.replace('\\"', '"') for v in _re.findall(r'NOT tags_area\.name:"((?:[^"\\]|\\.)*)"', filters)}
+    names = {t["name"] for t in (hit.get("tags_area") or [])}
+    return not (names & excluded)
+
+
+def _mock_index(monkeypatch, index_hits: list[dict], known_values: list[str]):
+    """Mocked Algolia index: facet discovery only reports known_values (as
+    real facet counts never include records lacking the attribute)."""
+    _patch_key_fetch(monkeypatch)
+    calls: list[dict] = []
+
+    def fake_algolia_post(url, *, headers, json, timeout=30):
+        calls.append(json)
+        if "facets" in json:
+            counts = {v: sum(1 for h in index_hits if v in {t["name"] for t in (h.get("tags_area") or [])})
+                      for v in known_values}
+            return _FakeHttpResponse({"nbHits": len(index_hits), "exhaustiveNbHits": True,
+                                      "facets": {"tags_area.name": counts}})
+        if "filters" in json:
+            matched = [h for h in index_hits if _matches_filters(h, json["filters"])]
+        else:
+            value = json["facetFilters"][0][0].split(":", 1)[1]
+            matched = [h for h in index_hits if value in {t["name"] for t in (h.get("tags_area") or [])}]
+        return _FakeHttpResponse({"hits": matched, "nbPages": 1 if matched else 0})
+
+    monkeypatch.setattr(probablygood.httpx, "post", fake_algolia_post)
+    return calls
+
+
+def test_fetch_raw_hits_bucketed_catch_all_fetches_hit_with_no_category(monkeypatch, caplog):
+    index_hits = [
+        {"objectID": "job-1", "tags_area": [{"name": "AI Safety & Policy"}]},
+        {"objectID": "job-2", "tags_area": [{"name": "Animal Welfare"}]},
+        {"objectID": "job-3", "tags_area": [{"name": "AI Safety & Policy"}, {"name": "Animal Welfare"}]},
+        {"objectID": "job-orphan"},  # no tags_area at all
+    ]
+    calls = _mock_index(monkeypatch, index_hits, ["AI Safety & Policy", "Animal Welfare"])
+
+    with caplog.at_level("INFO", logger="src.sources.probablygood"):
+        result = fetch_raw_hits_bucketed()
+
+    assert result.complete is True
+    assert result.fetched == result.nb_hits == 4
+    assert {h["objectID"] for h in result.hits} == {"job-1", "job-2", "job-3", "job-orphan"}
+    assert result.bucket_sizes[probablygood._CATCH_ALL_BUCKET] == 1
+
+    catch_all = [c for c in calls if "filters" in c]
+    assert len(catch_all) == 1
+    assert catch_all[0]["filters"] == (
+        'NOT tags_area.name:"AI Safety & Policy" AND NOT tags_area.name:"Animal Welfare"'
+    )
+
+    warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert any("catch-all" in m and "1 hit(s)" in m and "<missing>" in m for m in warnings)
+    assert any("exhaustiveNbHits=True" in r.getMessage() for r in caplog.records)
+
+
+def test_fetch_raw_hits_bucketed_catch_all_reports_unknown_category_values(monkeypatch, caplog):
+    index_hits = [
+        {"objectID": "job-1", "tags_area": [{"name": "Known"}]},
+        {"objectID": "job-2", "tags_area": [{"name": "Brand New Area"}]},
+    ]
+    _mock_index(monkeypatch, index_hits, ["Known"])
+
+    with caplog.at_level("WARNING", logger="src.sources.probablygood"):
+        result = fetch_raw_hits_bucketed()
+
+    assert result.complete is True
+    assert any("Brand New Area" in r.getMessage() for r in caplog.records)
+
+
+def test_fetch_raw_hits_bucketed_catch_all_silent_when_empty(monkeypatch, caplog):
+    index_hits = [{"objectID": "job-1", "tags_area": [{"name": "Known"}]}]
+    _mock_index(monkeypatch, index_hits, ["Known"])
+
+    with caplog.at_level("WARNING", logger="src.sources.probablygood"):
+        result = fetch_raw_hits_bucketed()
+
+    assert result.complete is True
+    assert result.bucket_sizes[probablygood._CATCH_ALL_BUCKET] == 0
+    assert not [r for r in caplog.records if r.levelname == "WARNING"]
+
+
+def test_catch_all_filter_escapes_quotes_and_backslashes():
+    f = probablygood._catch_all_filter(['Say "hi"', "a\\b"])
+    assert f == 'NOT tags_area.name:"Say \\"hi\\"" AND NOT tags_area.name:"a\\\\b"'

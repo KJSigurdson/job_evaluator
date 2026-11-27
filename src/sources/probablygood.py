@@ -145,11 +145,21 @@ def fetch_raw_hits() -> list[dict]:
 # 's "Full-Time" bucket is 1396; org.organization_type.name's "Nonprofit" is
 # 1103) — which would immediately hit the SAME pagination cliff one level
 # down. A direct union-of-per-bucket-objectIDs check against the live index
-# matched nbHits exactly (full coverage — no hit lacks a tags_area entry).
+# matched nbHits exactly at the time — but that stopped holding by 2026-11-27
+# (one posting with tags_area: [] made the union 1885 vs nbHits 1886), hence
+# the catch-all bucket in fetch_raw_hits_bucketed().
 # ---------------------------------------------------------------------------
 
 _BUCKET_FACET = "tags_area.name"
 _BUCKET_PAGE_SIZE = 1000
+_CATCH_ALL_BUCKET = "__catch_all__"
+
+
+def _catch_all_filter(facet_values: list[str]) -> str:
+    """Algolia `filters` string: AND-NOT of every known bucket value."""
+    def _quote(v: str) -> str:
+        return '"' + v.replace("\\", "\\\\").replace('"', '\\"') + '"'
+    return " AND ".join(f"NOT {_BUCKET_FACET}:{_quote(v)}" for v in facet_values)
 
 
 @dataclass
@@ -169,6 +179,11 @@ def fetch_raw_hits_bucketed() -> BucketedFetchResult:
     equivalent) — either failing is logged as a WARNING, not raised; callers
     treat complete=False as "this run's fetch may be missing postings", not
     an error.
+
+    After the per-value buckets, a final catch-all bucket fetches every hit
+    matching none of the known values (missing/empty/unknown tags_area) via
+    an AND-NOT `filters` query; it's logged at WARNING whenever non-empty and
+    appears in bucket_sizes under _CATCH_ALL_BUCKET.
     """
     app_id, api_key, index = fetch_search_key()
     url = f"https://{app_id.lower()}-dsn.algolia.net/1/indexes/{index}/query"
@@ -182,6 +197,10 @@ def fetch_raw_hits_bucketed() -> BucketedFetchResult:
     resp.raise_for_status()
     discovery = resp.json()
     nb_hits = discovery.get("nbHits", 0)
+    log.info(
+        "fetch_raw_hits_bucketed: unfiltered count query nbHits=%d exhaustiveNbHits=%s",
+        nb_hits, discovery.get("exhaustiveNbHits"),
+    )
     facet_values = list((discovery.get("facets") or {}).get(_BUCKET_FACET, {}).keys())
 
     if not facet_values:
@@ -205,29 +224,52 @@ def fetch_raw_hits_bucketed() -> BucketedFetchResult:
     bucket_sizes: dict[str, int] = {}
     any_bucket_capped = False
 
-    for value in facet_values:
-        bucket_count = 0
+    def _fetch_bucket(label: str, filter_params: dict) -> list[dict]:
+        nonlocal any_bucket_capped
+        bucket_hits: list[dict] = []
         for page in range(1000):  # safety ceiling; broken by nbPages check, same as fetch_raw_hits()
             resp = httpx.post(url, headers=headers, json={
-                "hitsPerPage": _BUCKET_PAGE_SIZE, "page": page,
-                "facetFilters": [[f"{_BUCKET_FACET}:{value}"]],
+                "hitsPerPage": _BUCKET_PAGE_SIZE, "page": page, **filter_params,
             }, timeout=30)
             resp.raise_for_status()
             data = resp.json()
             page_hits = data.get("hits", [])
-            for h in page_hits:
-                by_object_id[h["objectID"]] = h
-            bucket_count += len(page_hits)
+            bucket_hits.extend(page_hits)
             if len(page_hits) >= _BUCKET_PAGE_SIZE:
                 any_bucket_capped = True
                 log.warning(
-                    "fetch_raw_hits_bucketed: bucket %s=%r itself returned a full %d-hit "
+                    "fetch_raw_hits_bucketed: bucket %s itself returned a full %d-hit "
                     "page — may be hitting the same pagination cap one level down",
-                    _BUCKET_FACET, value, _BUCKET_PAGE_SIZE,
+                    label, _BUCKET_PAGE_SIZE,
                 )
             if page >= data.get("nbPages", 1) - 1:
                 break
-        bucket_sizes[value] = bucket_count
+        for h in bucket_hits:
+            by_object_id[h["objectID"]] = h
+        return bucket_hits
+
+    for value in facet_values:
+        bucket_sizes[value] = len(_fetch_bucket(
+            f"{_BUCKET_FACET}={value!r}", {"facetFilters": [[f"{_BUCKET_FACET}:{value}"]]},
+        ))
+
+    # Catch-all bucket: every hit matching NONE of the known facet values —
+    # i.e. hits with a missing/empty tags_area, or a value the discovery
+    # query didn't return. Algolia's negative filters match records that lack
+    # the attribute entirely, which is exactly the gap the per-value buckets
+    # leave (confirmed live 2026-11: union 1885 vs nbHits 1886, no bucket capped).
+    catch_all_hits = _fetch_bucket(_CATCH_ALL_BUCKET, {"filters": _catch_all_filter(facet_values)})
+    bucket_sizes[_CATCH_ALL_BUCKET] = len(catch_all_hits)
+    if catch_all_hits:
+        distinct_values = sorted({
+            name for h in catch_all_hits for name in (_tag_names(h.get("tags_area")) or ["<missing>"])
+        })
+        log.warning(
+            "fetch_raw_hits_bucketed: catch-all bucket (no known %s value) returned %d hit(s); "
+            "distinct %s values: %s; objectIDs: %s",
+            _BUCKET_FACET, len(catch_all_hits), _BUCKET_FACET, distinct_values,
+            [h.get("objectID") for h in catch_all_hits[:20]],
+        )
 
     hits = list(by_object_id.values())
     fetched = len(hits)
