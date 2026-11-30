@@ -47,8 +47,8 @@ def test_adapter_is_secondary_ea_board():
 def test_fixture_parse_counts(records):
     postings, drops = parse_records(records, today=TODAY)
     assert len(records) == 19
-    assert drops == {DROP_TYPE: 3, DROP_STALE: 3, DROP_NO_ORG: 1}
-    assert len(postings) == 12
+    assert drops == {DROP_TYPE: 3, DROP_STALE: 2, DROP_NO_ORG: 1}
+    assert len(postings) == 13
     assert {p.source_board for p in postings} == {"ea_board"}
 
 
@@ -136,13 +136,15 @@ def test_deadline_passed_dropped_today_kept():
 
 def test_stale_only_applies_without_deadline():
     postings, drops = parse_records([
-        _record(id="stale", createdAt="2026-07-01T00:00:00.000Z"),
-        _record(id="old-but-dated", createdAt="2026-07-01T00:00:00.000Z",
+        _record(id="stale", createdAt="2026-06-02T00:00:00.000Z"),
+        _record(id="old-but-dated", createdAt="2026-05-01T00:00:00.000Z",
                 applicationDeadline="2027-01-01", applicationLink="https://a.example/2"),
-        _record(id="boundary", createdAt="2026-08-02T00:00:00.000Z", applicationLink="https://a.example/3"),
+        _record(id="boundary", createdAt="2026-06-03T00:00:00.000Z", applicationLink="https://a.example/3"),
+        _record(id="150-days", createdAt="2026-07-03T00:00:00.000Z", applicationLink="https://a.example/4"),
     ], today=TODAY)
-    # 2026-11-30 - 120 days = 2026-08-02: exactly 120 days old is kept, older is dropped.
-    assert sorted(p.source_hints["airtable_id"] for p in postings) == ["boundary", "old-but-dated"]
+    # 2026-11-30 - 180 days = 2026-06-03: exactly 180 days old is kept, older is dropped;
+    # 150 days old (dropped under the earlier 120-day cutoff) is now kept.
+    assert sorted(p.source_hints["airtable_id"] for p in postings) == ["150-days", "boundary", "old-but-dated"]
     assert drops == {DROP_STALE: 1}
 
 
@@ -169,7 +171,7 @@ def test_fetch_uses_single_request_and_reports_complete(monkeypatch, records):
 
     assert calls == ["https://www.effectivealtruism.org/api/opportunities"]
     assert result.fetched == 19 and result.complete is True and result.nb_hits is None
-    assert len(result.postings) == 12
+    assert len(result.postings) == 13
 
 
 def test_fetch_raises_on_non_list_payload(monkeypatch):

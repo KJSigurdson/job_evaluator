@@ -81,7 +81,7 @@ from __future__ import annotations
 import logging
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
 from src.adapters.base import JobPosting
@@ -129,6 +129,12 @@ class IngestCounts:
     hints_written: int = 0           # jobs rows whose source_hints this run writes (see hint_updates)
     secondary_ownership_transfers: int = 0  # a PRIMARY board's posting took over a secondary-owned row
                                             # in place (see transfer_updates)
+    # Diagnostics only (compare=False: excluded from IngestCounts equality, so
+    # tests asserting the outcome counters above aren't coupled to them).
+    alias_hits: int = field(default=0, compare=False)  # incoming URL resolved via job_aliases, not jobs.canonical_url
+    secondary_noop_via_url: int = field(default=0, compare=False)        # split of secondary_overlap_noop +
+    secondary_noop_via_alias: int = field(default=0, compare=False)      # secondary_closed_noop by how the
+    secondary_noop_via_org_title: int = field(default=0, compare=False)  # owning row was matched
 
     def as_dict(self) -> dict:
         return {
@@ -140,6 +146,10 @@ class IngestCounts:
             "secondary_closed_noop": self.secondary_closed_noop,
             "hints_written": self.hints_written,
             "secondary_ownership_transfers": self.secondary_ownership_transfers,
+            "alias_hits": self.alias_hits,
+            "secondary_noop_via_url": self.secondary_noop_via_url,
+            "secondary_noop_via_alias": self.secondary_noop_via_alias,
+            "secondary_noop_via_org_title": self.secondary_noop_via_org_title,
         }
 
 
@@ -169,6 +179,18 @@ def _fetch_existing_jobs(client) -> tuple[dict[str, dict], dict[str, str], dict[
     by_org_title = {org_title_key(row["org"] or "", row["title"] or ""): row["id"] for row in rows}
     by_id = {row["id"]: row for row in rows}
     return by_url, by_org_title, by_id
+
+
+def _fetch_alias_job_ids(client) -> dict[str, str]:
+    """{alias_url: job_id} for every job_aliases row — paginated via
+    fetch_all() (PostgREST's silent 1000-row cap, same as
+    _fetch_existing_jobs). Read so an incoming posting whose URL is already a
+    KNOWN alias of a job resolves to that job directly, instead of relying on
+    the org/title key matching again (it often doesn't: the alias was usually
+    created by a different board whose org name differs, e.g. "FAR.AI" vs
+    "FAR AI")."""
+    rows = fetch_all(client.table("job_aliases").select("alias_url,job_id"))
+    return {row["alias_url"]: row["job_id"] for row in rows}
 
 
 def _write_unchanged_last_seen(client, canonical_urls: list[str], seen_at: str) -> None:
@@ -243,8 +265,20 @@ def ingest(
     per row per run: the in-memory state flips to the primary owner at once,
     so a second primary board's sighting later in the batch (registry order:
     80k before PG) takes the ordinary primary-to-primary cross-board path.
+
+    ALIAS-AWARE URL LOOKUP (all boards): an incoming canonical_url that is not
+    any jobs row's canonical_url is looked up in job_aliases (the live table,
+    plus aliases created earlier in this same run). A hit resolves to the
+    alias's job and continues as a URL match against THAT row's
+    canonical_url: secondary no-op / secondary->primary transfer / restricted
+    upgrade / reopen of a closed row exactly as for a direct URL match. For an
+    OPEN row not being upgraded or transferred, the sighting is an alias
+    sighting (counted `aliased`, owner's last_seen bumped via the post-loop
+    alias touch) — never a content comparison, so two URLs of one job can't
+    flip-flop its description. No new job_aliases row is written (it exists).
     """
     by_url, by_org_title, by_id = _fetch_existing_jobs(client)
+    alias_job_ids = _fetch_alias_job_ids(client)  # alias_url -> job_id; extended with this run's new aliases
 
     now = datetime.now(timezone.utc).isoformat()
     counts = IngestCounts()
@@ -282,6 +316,9 @@ def ingest(
                                               # Its OWN bucket (not changed_updates): the cross-board branch pops
                                               # changed_updates[canonical] when a second primary board sees the
                                               # same URL later in the batch, which must not undo a transfer.
+    canonical_by_id: dict[str, str] = {job_id: row["canonical_url"] for job_id, row in by_id.items()}
+                                              # job_id -> its CURRENT canonical_url (kept current through this
+                                              # run's inserts and transfers) — resolves an alias hit to the row.
     new_job_boards: dict[str, str] = {}      # job_id -> source_board for rows inserted THIS run (absent from
                                               # by_id by design — see the alias last_seen bump), so the
                                               # secondary-board org/title check can still see their owner.
@@ -298,15 +335,27 @@ def ingest(
         """Primary board takes over a secondary-owned row in place — see the
         docstring's OWNERSHIP TRANSFER paragraph. *owner* is the stored row
         (by_url entry for a URL match, by_id entry for an org/title match)."""
+        # Status follows the restricted-board upgrade's pattern, not a flip
+        # to pending_enrich: an already-enriched row STAYS 'enriched' (so it
+        # never drops out of the matching pool, which reads status='enriched'
+        # only — enrich_jobs' 7-day re-enrich cooldown could otherwise hide it
+        # for up to a week) and reenrich_requested_at records that the new
+        # content is owed a re-enrich (set only when currently null, same as
+        # the real-change branch). Not yet enriched -> keeps its own status
+        # (pending_enrich). A closed row reopens: 'enriched' if it has an
+        # enrichment, else 'pending_enrich'.
         content_changed = owner.get("content_hash") != this_hash
         was_closed = owner.get("status") == "closed"
         has_enrichment = owner.get("enrichment") is not None
-        if content_changed:
-            status = "pending_enrich"
+        if has_enrichment:
+            status = "enriched"
         elif was_closed:
-            status = "enriched" if has_enrichment else "pending_enrich"
+            status = "pending_enrich"
         else:
             status = owner.get("status")
+        reenrich_requested_at = owner.get("reenrich_requested_at")
+        if content_changed and has_enrichment and reenrich_requested_at is None:
+            reenrich_requested_at = now
         transfer_updates[job_id] = {
             "id": job_id,
             "canonical_url": new_canonical,
@@ -318,11 +367,13 @@ def ingest(
             "content_hash": this_hash,
             "last_seen": now,
             "status": status,
+            "reenrich_requested_at": reenrich_requested_at,
         }
         if new_canonical != old_canonical:
             new_aliases[old_canonical] = {
                 "alias_url": old_canonical, "job_id": job_id, "source_board": owner["source_board"],
             }
+            alias_job_ids[old_canonical] = job_id
             by_url.pop(old_canonical, None)
             id_by_url.pop(old_canonical, None)
         log.info(
@@ -334,9 +385,10 @@ def ingest(
         by_url[new_canonical] = {
             "content_hash": this_hash, "source_board": posting.source_board,
             "raw_description": posting.description, "enrichment": owner.get("enrichment"),
-            "reenrich_requested_at": owner.get("reenrich_requested_at"), "status": status,
+            "reenrich_requested_at": reenrich_requested_at, "status": status,
         }
         id_by_url[new_canonical] = job_id
+        canonical_by_id[job_id] = new_canonical
         # Old org/title key keeps pointing here too, so a later secondary
         # sighting under the secondary board's own org/title is a no-op.
         by_org_title[org_title_key(posting.org, posting.title)] = job_id
@@ -355,6 +407,18 @@ def ingest(
         this_hash = content_hash(posting.description)
 
         existing = by_url.get(canonical)
+        via_alias = False
+        if existing is None:
+            alias_job_id = alias_job_ids.get(canonical)
+            owner_canonical = canonical_by_id.get(alias_job_id) if alias_job_id is not None else None
+            if owner_canonical is not None and by_url.get(owner_canonical) is not None:
+                # Known alias of an existing job: continue as a URL match
+                # against the OWNING row (see ALIAS-AWARE URL LOOKUP above).
+                via_alias = True
+                counts.alias_hits += 1
+                board_counts.alias_hits += 1
+                canonical = owner_canonical
+                existing = by_url[owner_canonical]
         if existing is not None:
             if posting.source_board in secondary_boards and existing["source_board"] != posting.source_board:
                 # Secondary board re-listing another board's job: do nothing
@@ -367,6 +431,12 @@ def ingest(
                 else:
                     counts.secondary_overlap_noop += 1
                     board_counts.secondary_overlap_noop += 1
+                if via_alias:
+                    counts.secondary_noop_via_alias += 1
+                    board_counts.secondary_noop_via_alias += 1
+                else:
+                    counts.secondary_noop_via_url += 1
+                    board_counts.secondary_noop_via_url += 1
                 continue
             incoming_primary = (
                 posting.source_board not in secondary_boards
@@ -376,9 +446,25 @@ def ingest(
                     and id_by_url.get(canonical) is not None):
                 _transfer_ownership(
                     posting, board_counts, id_by_url[canonical], existing,
-                    old_canonical=canonical, new_canonical=canonical, this_hash=this_hash, match_type="url",
+                    old_canonical=canonical, new_canonical=canonical, this_hash=this_hash,
+                    match_type="alias" if via_alias else "url",
                 )
                 continue
+            if via_alias and existing.get("status") != "closed":
+                owner_restricted = existing["source_board"] in _RESTRICTED_SOURCE_BOARDS
+                incoming_restricted = posting.source_board in _RESTRICTED_SOURCE_BOARDS
+                if not (owner_restricted and not incoming_restricted):
+                    # Alias sighting of an open job: same outcome the org/title
+                    # alias branch has always had (aliased + owner's last_seen
+                    # bumped post-loop, which defers to any direct touch of
+                    # that row this run), minus re-writing the alias row.
+                    alias_matched_job_ids.add(id_by_url[canonical])
+                    counts.aliased += 1
+                    board_counts.aliased += 1
+                    continue
+                # else: a permitted board's alias hit on a restricted-board row
+                # falls through to the normal restricted upgrade below (keyed on
+                # the owning row's canonical_url, which is left unchanged).
             if existing.get("status") == "closed":
                 # Seen again — reopen (see src/closure.py and this module's
                 # docstring). Checked before cross-board/hash comparisons:
@@ -601,6 +687,8 @@ def ingest(
                 else:
                     counts.secondary_overlap_noop += 1
                     board_counts.secondary_overlap_noop += 1
+                counts.secondary_noop_via_org_title += 1
+                board_counts.secondary_noop_via_org_title += 1
                 continue
         if (matched_job_id is not None and posting.source_board not in secondary_boards
                 and posting.source_board not in _RESTRICTED_SOURCE_BOARDS):
@@ -646,6 +734,8 @@ def ingest(
                     "alias_url": old_canonical_url, "job_id": matched_job_id,
                     "source_board": matched_row["source_board"],
                 }
+                alias_job_ids[old_canonical_url] = matched_job_id
+                canonical_by_id[matched_job_id] = canonical
                 log.info(
                     "Board-upgrading job %s: %r @ %r now sourced from %s (was %s)",
                     matched_job_id, posting.title, posting.org, posting.source_board, matched_row["source_board"],
@@ -669,6 +759,7 @@ def ingest(
             new_aliases[canonical] = {
                 "alias_url": canonical, "job_id": matched_job_id, "source_board": posting.source_board,
             }
+            alias_job_ids[canonical] = matched_job_id
             log.info(
                 "Aliasing %r @ %r (%s) to existing job %s via org/title match",
                 posting.title, posting.org, canonical, matched_job_id,
@@ -702,6 +793,7 @@ def ingest(
         by_org_title[key] = new_id  # visible to later postings in this same run
         new_job_boards[new_id] = posting.source_board
         id_by_url[canonical] = new_id
+        canonical_by_id[new_id] = canonical
         # Also visible by URL: a source board can list the exact same canonical_url
         # twice in one fetch (observed for real against 80,000 Hours — not a
         # re-post under a different URL, the literal same URL twice). Without this,

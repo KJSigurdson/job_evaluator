@@ -1143,18 +1143,18 @@ _EA_HINTS = {"airtable_id": "recX", "opportunity_types": ["Full-time"]}
 
 def _seed_ea_row(fake_client, *, url="https://jobs.80000hours.org/head-of-data", status="enriched",
                  description="EA board's short AI summary.", org="GiveDirectly", title="Head of Data",
-                 enrichment=None, job_id="job-ea"):
+                 enrichment="default", job_id="job-ea"):
     fake_client.seed("jobs", [{
         "id": job_id, "canonical_url": normalize_job_url(url), "source_board": "ea_board",
         "org": org, "title": title, "content_hash": content_hash(description),
         "raw_description": description, "location_field": "London, UK", "status": status,
         "first_seen": "2025-12-01T00:00:00+00:00", "last_seen": _OLD_SEEN,
-        "enrichment": enrichment if enrichment is not None else {"summary": "x"},
+        "enrichment": {"summary": "x"} if enrichment == "default" else enrichment,
         "reenrich_requested_at": None, "source_hints": _EA_HINTS,
     }])
 
 
-def test_transfer_url_match_updates_in_place_and_queues_enrichment(fake_client, caplog):
+def test_transfer_url_match_updates_in_place_and_requests_reenrich(fake_client, caplog):
     _seed_ea_row(fake_client)
     p = _posting(description="80k's full description, much longer than the EA summary.")
 
@@ -1168,7 +1168,11 @@ def test_transfer_url_match_updates_in_place_and_queues_enrichment(fake_client, 
     assert row["raw_description"] == p.description
     assert row["content_hash"] == content_hash(p.description)
     assert row["location_field"] == p.location_field
-    assert row["status"] == "pending_enrich"
+    # IAP-upgrade pattern: stays 'enriched' (never leaves the matching pool),
+    # re-enrich owed via reenrich_requested_at.
+    assert row["status"] == "enriched"
+    assert row["reenrich_requested_at"] is not None
+    assert row["enrichment"] == {"summary": "x"}
     assert row["first_seen"] == "2025-12-01T00:00:00+00:00"
     assert row["last_seen"] != _OLD_SEEN
     assert row["source_hints"] == _EA_HINTS
@@ -1193,7 +1197,8 @@ def test_transfer_org_title_match_updates_in_place_repoints_url_and_aliases_old(
     assert row["canonical_url"] == normalize_job_url(p.url)
     assert (row["org"], row["title"]) == ("GiveDirectly", "Head of Data")
     assert row["raw_description"] == p.description
-    assert row["status"] == "pending_enrich"
+    assert row["status"] == "enriched"
+    assert row["reenrich_requested_at"] is not None
     assert row["source_hints"] == _EA_HINTS
     [alias] = fake_client.table("job_aliases").rows
     assert alias == {"alias_url": normalize_job_url("https://docs.google.com/document/d/abc"),
@@ -1211,6 +1216,27 @@ def test_transfer_identical_description_keeps_status(fake_client):
     [row] = fake_client.table("jobs").rows
     assert row["source_board"] == "80000_hours"
     assert row["status"] == "enriched"
+    assert row["reenrich_requested_at"] is None  # content unchanged: no re-enrich owed
+
+
+def test_transfer_does_not_rebump_an_existing_reenrich_request(fake_client):
+    _seed_ea_row(fake_client)
+    fake_client.table("jobs").rows[0]["reenrich_requested_at"] = "2026-11-01T00:00:00+00:00"
+
+    ingest([_posting(description="80k text.")], client=fake_client, secondary_boards=_SECONDARY)
+
+    assert fake_client.table("jobs").rows[0]["reenrich_requested_at"] == "2026-11-01T00:00:00+00:00"
+
+
+def test_transfer_of_not_yet_enriched_row_keeps_its_status(fake_client):
+    _seed_ea_row(fake_client, status="pending_enrich", enrichment=None)
+
+    ingest([_posting(description="80k text.")], client=fake_client, secondary_boards=_SECONDARY)
+
+    row = fake_client.table("jobs").rows[0]
+    assert row["status"] == "pending_enrich"
+    assert row["reenrich_requested_at"] is None
+    assert row["source_board"] == "80000_hours"
 
 
 def test_transfer_reopens_closed_secondary_row(fake_client):
@@ -1225,8 +1251,18 @@ def test_transfer_reopens_closed_secondary_row(fake_client):
     assert row["source_board"] == "80000_hours"
 
 
-def test_transfer_reopens_closed_secondary_row_with_changed_content_as_pending(fake_client):
+def test_transfer_reopens_closed_secondary_row_with_changed_content(fake_client):
     _seed_ea_row(fake_client, status="closed")
+
+    ingest([_posting(description="New 80k text.")], client=fake_client, secondary_boards=_SECONDARY)
+
+    row = fake_client.table("jobs").rows[0]
+    assert row["status"] == "enriched"
+    assert row["reenrich_requested_at"] is not None
+
+
+def test_transfer_reopens_closed_never_enriched_row_as_pending(fake_client):
+    _seed_ea_row(fake_client, status="closed", enrichment=None)
 
     ingest([_posting(description="New 80k text.")], client=fake_client, secondary_boards=_SECONDARY)
 
@@ -1316,3 +1352,120 @@ def test_transfer_dry_run_counts_without_writing(fake_client):
     _assert_nothing_written(fake_client)
     assert {r["source_board"] for r in fake_client.table("jobs").rows} == {"ea_board"}
 
+
+# ---------------------------------------------------------------------------
+# Alias-aware URL lookup: an incoming URL that's a known job_aliases.alias_url
+# (live table or created earlier this run) resolves to that alias's job.
+# ---------------------------------------------------------------------------
+
+_ALIAS_URL = "https://jobs.lever.co/givedirectly/head-of-data"
+
+
+def _seed_80k_row_with_alias(fake_client, *, status="enriched", board="80000_hours"):
+    p = _posting()
+    _seed_owned(fake_client, p, board=board, status=status)
+    fake_client.seed("job_aliases", [{"alias_url": normalize_job_url(_ALIAS_URL), "job_id": "job-1",
+                                      "source_board": "probably_good"}])
+
+
+def test_ea_posting_on_existing_alias_of_80k_row_is_a_secondary_noop(fake_client):
+    _seed_80k_row_with_alias(fake_client)
+    # Different org spelling, so the org/title key would NOT catch it.
+    p = _ea_posting(url=_ALIAS_URL, org="Give Directly Inc.")
+
+    counts = ingest([p], client=fake_client, secondary_boards=_SECONDARY)
+
+    assert counts == IngestCounts(ingested=1, secondary_overlap_noop=1)
+    assert counts.alias_hits == 1 and counts.secondary_noop_via_alias == 1
+    _assert_nothing_written(fake_client)
+    assert fake_client.table("jobs").rows[0]["last_seen"] == _OLD_SEEN
+
+
+def test_ea_posting_on_alias_of_closed_80k_row_is_a_closed_noop(fake_client):
+    _seed_80k_row_with_alias(fake_client, status="closed")
+
+    counts = ingest([_ea_posting(url=_ALIAS_URL, org="Other Org")], client=fake_client, secondary_boards=_SECONDARY)
+
+    assert counts == IngestCounts(ingested=1, secondary_closed_noop=1)
+    assert fake_client.table("jobs").rows[0]["status"] == "closed"
+
+
+def test_ea_posting_on_alias_created_earlier_in_same_run_is_a_secondary_noop(fake_client):
+    _seed_owned(fake_client, _posting(), board="80000_hours")
+    pg = _posting(url=_ALIAS_URL, source_board="probably_good")  # org/title match -> new alias this run
+    ea = _ea_posting(url=_ALIAS_URL, org="Give Directly Inc.")   # org/title would NOT match
+
+    counts = ingest([pg, ea], client=fake_client, secondary_boards=_SECONDARY)
+
+    assert counts.aliased == 1 and counts.new == 0
+    assert counts.secondary_overlap_noop == 1 and counts.secondary_noop_via_alias == 1
+    assert len(fake_client.table("jobs").rows) == 1
+
+
+def test_primary_posting_on_alias_of_another_primary_row_is_not_a_duplicate_insert(fake_client):
+    _seed_80k_row_with_alias(fake_client)
+    p = _posting(url=_ALIAS_URL, source_board="probably_good", org="GiveDirectly, Inc.", title="Head of Data (Remote)")
+
+    counts = ingest([p], client=fake_client, secondary_boards=_SECONDARY)
+
+    assert counts == IngestCounts(ingested=1, aliased=1)
+    assert counts.alias_hits == 1
+    jobs = fake_client.table("jobs")
+    assert jobs.insert_calls == [] and len(jobs.rows) == 1
+    row = jobs.rows[0]
+    assert row["source_board"] == "80000_hours"
+    assert row["raw_description"] == _posting().description  # alias sighting never rewrites content
+    assert row["last_seen"] != _OLD_SEEN
+    assert fake_client.table("job_aliases").upsert_calls == []  # alias already exists
+
+
+def test_primary_alias_hit_reopens_closed_row(fake_client):
+    _seed_80k_row_with_alias(fake_client, status="closed")
+
+    counts = ingest([_posting(url=_ALIAS_URL, org="Other spelling")], client=fake_client, secondary_boards=_SECONDARY)
+
+    assert counts == IngestCounts(ingested=1, reopened=1)
+    row = fake_client.table("jobs").rows[0]
+    assert row["status"] == "enriched"
+    assert row["canonical_url"] == normalize_job_url(_posting().url)  # owning row's URL kept
+
+
+def test_primary_alias_hit_on_ea_row_transfers_ownership(fake_client, caplog):
+    _seed_ea_row(fake_client)
+    fake_client.seed("job_aliases", [{"alias_url": normalize_job_url(_ALIAS_URL), "job_id": "job-ea",
+                                      "source_board": "ea_board"}])
+
+    with caplog.at_level("INFO"):
+        counts = ingest([_posting(url=_ALIAS_URL, org="Other spelling", description="80k.")],
+                        client=fake_client, secondary_boards=_SECONDARY)
+
+    assert counts == IngestCounts(ingested=1, secondary_ownership_transfers=1)
+    row = fake_client.table("jobs").rows[0]
+    assert row["id"] == "job-ea" and row["source_board"] == "80000_hours"
+    assert any("match_type=alias" in r.getMessage() for r in caplog.records)
+
+
+def test_url_in_neither_jobs_nor_aliases_unchanged_behaviour(fake_client):
+    _seed_80k_row_with_alias(fake_client)
+    p = _posting(url="https://boards.greenhouse.io/x/jobs/42", org="Brand New Org", title="Brand New Role")
+
+    counts = ingest([p], client=fake_client, secondary_boards=_SECONDARY)
+
+    assert counts == IngestCounts(ingested=1, new=1)
+    assert counts.alias_hits == 0
+    assert len(fake_client.table("jobs").rows) == 2
+
+
+def test_job_aliases_read_is_paginated(fake_client, monkeypatch):
+    from src import ingest as ingest_mod
+    seen_tables = []
+    real_fetch_all = ingest_mod.fetch_all
+
+    def spy(query, **kw):
+        seen_tables.append(getattr(query, "_table", None))
+        return real_fetch_all(query, **kw)
+
+    monkeypatch.setattr(ingest_mod, "fetch_all", spy)
+    ingest([_posting()], client=fake_client)
+
+    assert fake_client.table("job_aliases") in seen_tables

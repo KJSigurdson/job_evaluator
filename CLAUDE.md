@@ -43,12 +43,17 @@ src/
                                    # board (SourceAdapter.secondary=True, registered LAST): ingest treats a
                                    # sighting of a job another board owns (URL or org/title) as a full no-op —
                                    # no last_seen bump, no reopen, no content change, no alias. Filters by type/
-                                   # deadline/120-day staleness in the adapter; sets JobPosting.source_hints
+                                   # deadline/180-day staleness in the adapter; sets JobPosting.source_hints
                                    # (-> jobs.source_hints, written in ingest's own last upsert; not yet read
                                    # by enrichment)
   ingest.py                       # dedup/alias JobPostings into `jobs`/`job_aliases` (canonical_url exact match ->
                                    # update-in-place on content change; org/title fuzzy match -> job_aliases row,
-                                   # not a new jobs row); writes run_metrics per-board counts
+                                   # not a new jobs row); a URL that isn't a jobs.canonical_url but IS a known
+                                   # job_aliases.alias_url (live table, paginated, + this run's new aliases)
+                                   # resolves to that alias's job and continues as a URL match. A primary board
+                                   # matching a secondary-owned (ea_board) row takes it over in place (same id;
+                                   # stays 'enriched' + reenrich_requested_at on content change); writes
+                                   # run_metrics per-board counts
   models/
     job_enrichment.py             # JobEnrichment/WorkArrangement/SalaryRange — strict (extra="forbid") schema for
                                    # jobs.enrichment jsonb, incl. posting_type (job/internship/fellowship/volunteer/
@@ -112,6 +117,12 @@ supabase/migrations/              # SQL applied by hand via the Supabase dashboa
 ### Critical invariant: matches_v2 upsert never touches user-owned columns
 
 Same principle as v1's `matches` table: `tier2_enrich.py`'s upsert payload is `{user_id, job_id, tier1_score, tier2, created_at}` — structurally no `status`/`user_notes`/`discarded` fields. The already-matched skip-set (step 4 above) means an existing `matches_v2` row is never re-processed, let alone re-upserted, by a later run.
+
+### Ingest ownership rules (`src/ingest.py`)
+
+- **URL resolution order:** an incoming posting's canonical URL is resolved against `jobs.canonical_url` first, then `job_aliases.alias_url` (the live table, read through `fetch_all()`, plus aliases created earlier in the same run). An alias hit resolves to that alias's job and then follows the normal URL-match branches for the incoming board. For an open row it counts as an alias sighting (`aliased`, owner's `last_seen` bumped), never a content comparison. Only after both miss does the org/title key get a chance.
+- **Secondary boards never bump, reopen or update another board's row.** A board with `SourceAdapter.secondary=True` (today `ea_board`) that sees a job owned by any other board — by URL, alias or org/title — is a full no-op: no `last_seen`, no reopen, no content change, no alias row. It only inserts genuinely new postings and maintains its own rows.
+- **Primary boards take ownership of secondary-owned rows** in place (same `jobs.id`, so `matches_v2` references survive): board, org, title, description, location and hash are replaced; `first_seen`/`source_hints`/`enrichment` kept; closed rows reopened. Re-enrichment uses the restricted-board upgrade pattern — an enriched row **stays `status='enriched'`** and gets `reenrich_requested_at` set when `content_hash` changed. It must **not** flip to `pending_enrich`: matching only reads `status='enriched'`, and `enrich_jobs`' 7-day re-enrich cooldown would hide the job from every user for up to a week. At most one transfer per row per run (first primary in registry order wins).
 
 ## Secrets
 
