@@ -127,6 +127,8 @@ class IngestCounts:
                                      # -> nothing written at all (see secondary_boards on ingest())
     secondary_closed_noop: int = 0   # ...and that other board's row is status='closed' -> NOT reopened
     hints_written: int = 0           # jobs rows whose source_hints this run writes (see hint_updates)
+    secondary_ownership_transfers: int = 0  # a PRIMARY board's posting took over a secondary-owned row
+                                            # in place (see transfer_updates)
 
     def as_dict(self) -> dict:
         return {
@@ -137,6 +139,7 @@ class IngestCounts:
             "secondary_overlap_noop": self.secondary_overlap_noop,
             "secondary_closed_noop": self.secondary_closed_noop,
             "hints_written": self.hints_written,
+            "secondary_ownership_transfers": self.secondary_ownership_transfers,
         }
 
 
@@ -222,6 +225,24 @@ def ingest(
     pre-empts the restricted-board upgrade. A secondary board's postings for
     jobs it owns itself (or genuinely new ones) take the normal paths. Empty
     by default, so every existing caller/board behaves exactly as before.
+
+    The reverse direction is an OWNERSHIP TRANSFER: a PRIMARY (non-secondary,
+    non-restricted) board's posting that matches a row a secondary board owns
+    — by canonical_url or by org/title — takes that row over IN PLACE (same
+    jobs.id, so matches_v2 and every other reference stay valid): source_board,
+    raw_description, title, org, location_field and content_hash become the
+    primary posting's; first_seen and source_hints are kept; last_seen=now.
+    Status: content changed -> 'pending_enrich' (picked up by the next batch
+    enrichment); unchanged and open -> left as-is; unchanged and closed ->
+    reopened exactly like the normal reopen branch. canonical_url follows the
+    restricted-board upgrade convention: a URL match keeps it (it IS the same
+    URL); an org/title match re-points it to the primary posting's URL and
+    demotes the secondary board's URL to a job_aliases row (collision-free:
+    that branch is only reached when the incoming URL is not already any jobs
+    row's canonical_url, this run's inserts included). At most one transfer
+    per row per run: the in-memory state flips to the primary owner at once,
+    so a second primary board's sighting later in the batch (registry order:
+    80k before PG) takes the ordinary primary-to-primary cross-board path.
     """
     by_url, by_org_title, by_id = _fetch_existing_jobs(client)
 
@@ -253,6 +274,14 @@ def ingest(
                                                 # keyed by canonical_url and upserted on_conflict="canonical_url"
                                                 # (this one is upserted on_conflict="id" instead, since the url
                                                 # itself is what's changing).
+    id_by_url: dict[str, str] = {canonical_url: row["id"] for canonical_url, row in by_url.items()}
+                                              # canonical_url -> jobs.id, kept current through this run's
+                                              # inserts and transfers (by_url entries are rebuilt without an
+                                              # id by several branches below, so the id lives here instead).
+    transfer_updates: dict[str, dict] = {}   # job_id -> full in-place takeover payload, upserted on_conflict="id".
+                                              # Its OWN bucket (not changed_updates): the cross-board branch pops
+                                              # changed_updates[canonical] when a second primary board sees the
+                                              # same URL later in the batch, which must not undo a transfer.
     new_job_boards: dict[str, str] = {}      # job_id -> source_board for rows inserted THIS run (absent from
                                               # by_id by design — see the alias last_seen bump), so the
                                               # secondary-board org/title check can still see their owner.
@@ -261,6 +290,61 @@ def ingest(
                                               # seen via alias match (re-posted under a new URL every time)
                                               # never gets its OWN last_seen touched, and a closure step
                                               # keyed on last_seen would wrongly treat it as gone stale.
+
+    def _transfer_ownership(
+        posting: JobPosting, board_counts: IngestCounts, job_id: str, owner: dict,
+        old_canonical: str, new_canonical: str, this_hash: str, match_type: str,
+    ) -> None:
+        """Primary board takes over a secondary-owned row in place — see the
+        docstring's OWNERSHIP TRANSFER paragraph. *owner* is the stored row
+        (by_url entry for a URL match, by_id entry for an org/title match)."""
+        content_changed = owner.get("content_hash") != this_hash
+        was_closed = owner.get("status") == "closed"
+        has_enrichment = owner.get("enrichment") is not None
+        if content_changed:
+            status = "pending_enrich"
+        elif was_closed:
+            status = "enriched" if has_enrichment else "pending_enrich"
+        else:
+            status = owner.get("status")
+        transfer_updates[job_id] = {
+            "id": job_id,
+            "canonical_url": new_canonical,
+            "source_board": posting.source_board,
+            "org": posting.org,
+            "title": posting.title,
+            "raw_description": posting.description,
+            "location_field": posting.location_field,
+            "content_hash": this_hash,
+            "last_seen": now,
+            "status": status,
+        }
+        if new_canonical != old_canonical:
+            new_aliases[old_canonical] = {
+                "alias_url": old_canonical, "job_id": job_id, "source_board": owner["source_board"],
+            }
+            by_url.pop(old_canonical, None)
+            id_by_url.pop(old_canonical, None)
+        log.info(
+            "Ownership transfer: job %s from_board=%s to_board=%s match_type=%s",
+            job_id, owner["source_board"], posting.source_board, match_type,
+        )
+        counts.secondary_ownership_transfers += 1
+        board_counts.secondary_ownership_transfers += 1
+        by_url[new_canonical] = {
+            "content_hash": this_hash, "source_board": posting.source_board,
+            "raw_description": posting.description, "enrichment": owner.get("enrichment"),
+            "reenrich_requested_at": owner.get("reenrich_requested_at"), "status": status,
+        }
+        id_by_url[new_canonical] = job_id
+        # Old org/title key keeps pointing here too, so a later secondary
+        # sighting under the secondary board's own org/title is a no-op.
+        by_org_title[org_title_key(posting.org, posting.title)] = job_id
+        if job_id in by_id:
+            by_id[job_id] = {
+                **by_id[job_id], "canonical_url": new_canonical, "source_board": posting.source_board,
+                "content_hash": this_hash, "org": posting.org, "title": posting.title, "status": status,
+            }
 
     for posting in postings:
         counts.ingested += 1
@@ -283,6 +367,17 @@ def ingest(
                 else:
                     counts.secondary_overlap_noop += 1
                     board_counts.secondary_overlap_noop += 1
+                continue
+            incoming_primary = (
+                posting.source_board not in secondary_boards
+                and posting.source_board not in _RESTRICTED_SOURCE_BOARDS
+            )
+            if (incoming_primary and existing["source_board"] in secondary_boards
+                    and id_by_url.get(canonical) is not None):
+                _transfer_ownership(
+                    posting, board_counts, id_by_url[canonical], existing,
+                    old_canonical=canonical, new_canonical=canonical, this_hash=this_hash, match_type="url",
+                )
                 continue
             if existing.get("status") == "closed":
                 # Seen again — reopen (see src/closure.py and this module's
@@ -507,6 +602,16 @@ def ingest(
                     counts.secondary_overlap_noop += 1
                     board_counts.secondary_overlap_noop += 1
                 continue
+        if (matched_job_id is not None and posting.source_board not in secondary_boards
+                and posting.source_board not in _RESTRICTED_SOURCE_BOARDS):
+            owner_row = by_id.get(matched_job_id)
+            if owner_row is not None and owner_row.get("source_board") in secondary_boards:
+                _transfer_ownership(
+                    posting, board_counts, matched_job_id, owner_row,
+                    old_canonical=owner_row["canonical_url"], new_canonical=canonical,
+                    this_hash=this_hash, match_type="org_title",
+                )
+                continue
         if matched_job_id is not None:
             matched_row = by_id.get(matched_job_id)
             matched_restricted = matched_row is not None and matched_row.get("source_board") in _RESTRICTED_SOURCE_BOARDS
@@ -596,6 +701,7 @@ def ingest(
         })
         by_org_title[key] = new_id  # visible to later postings in this same run
         new_job_boards[new_id] = posting.source_board
+        id_by_url[canonical] = new_id
         # Also visible by URL: a source board can list the exact same canonical_url
         # twice in one fetch (observed for real against 80,000 Hours — not a
         # re-post under a different URL, the literal same URL twice). Without this,
@@ -670,10 +776,11 @@ def ingest(
             "DRY RUN — ingest would write: %d new job(s), %d updated (content changed), %d minor "
             "(cosmetic, no re-enrich), %d cross-board (no re-enrich), %d unchanged (last_seen touch), "
             "%d aliased, %d reopened, %d board-upgraded; secondary no-ops: %d overlap, %d closed; "
-            "%d source_hints",
+            "%d source_hints; %d secondary ownership transfer(s)",
             counts.new, counts.updated, counts.minor_update, counts.cross_board, counts.unchanged,
             counts.aliased, counts.reopened, counts.board_upgraded,
             counts.secondary_overlap_noop, counts.secondary_closed_noop, counts.hints_written,
+            counts.secondary_ownership_transfers,
         )
         return counts
 
@@ -691,6 +798,15 @@ def ingest(
         # column that ISN'T changing (see board_upgrade_by_id's own comment
         # at declaration).
         chunked_upsert(client.table("jobs"), list(board_upgrade_by_id.values()), on_conflict="id")
+    if transfer_updates:
+        # on_conflict="id": an org/title transfer changes canonical_url itself
+        # (same reason as board_upgrade_by_id). Written before every last_seen
+        # touch / alias write, so a later same-run touch of the NEW canonical_url
+        # (e.g. a second primary board's cross-board sighting) finds the row.
+        # Uniform payload shape across every transfer (see the module
+        # docstring's heterogeneous-upsert warning); first_seen/source_hints/
+        # enrichment are never in it, so they're preserved.
+        chunked_upsert(client.table("jobs"), list(transfer_updates.values()), on_conflict="id")
     if minor_updates:
         chunked_upsert(client.table("jobs"), list(minor_updates.values()), on_conflict="canonical_url")
     if reopened_updates:
@@ -725,10 +841,12 @@ def ingest(
 
     log.info(
         "Ingest complete: %d posting(s) -> %d new, %d updated, %d minor, %d cross-board, %d unchanged, "
-        "%d aliased, %d reopened, %d board-upgraded; secondary no-ops: %d overlap, %d closed; %d source_hints",
+        "%d aliased, %d reopened, %d board-upgraded; secondary no-ops: %d overlap, %d closed; %d source_hints; "
+        "%d secondary ownership transfer(s)",
         counts.ingested, counts.new, counts.updated, counts.minor_update, counts.cross_board,
         counts.unchanged, counts.aliased, counts.reopened, counts.board_upgraded,
         counts.secondary_overlap_noop, counts.secondary_closed_noop, counts.hints_written,
+        counts.secondary_ownership_transfers,
     )
     return counts
 

@@ -1103,16 +1103,6 @@ def test_primary_org_title_alias_unchanged_when_secondary_boards_set(fake_client
     assert fake_client.table("jobs").rows[0]["last_seen"] != _OLD_SEEN
 
 
-def test_primary_sighting_of_an_ea_board_owned_row_is_a_normal_cross_board_touch(fake_client):
-    p = _posting()  # 80000_hours
-    _seed_owned(fake_client, _ea_posting(description="EA summary."), board="ea_board")
-
-    counts = ingest([p], client=fake_client, secondary_boards=_SECONDARY)
-
-    assert counts == IngestCounts(ingested=1, cross_board=1)
-    assert fake_client.table("jobs").rows[0]["source_board"] == "ea_board"
-
-
 def test_primary_payloads_never_carry_source_hints(fake_client):
     ingest([_posting(), _posting(url="https://a.example.org/2", title="Other")], client=fake_client,
            secondary_boards=_SECONDARY)
@@ -1141,4 +1131,188 @@ def test_secondary_dry_run_counts_hints_and_noops_writes_nothing(fake_client):
 
     assert counts == IngestCounts(ingested=2, new=1, secondary_overlap_noop=1, hints_written=1)
     _assert_nothing_written(fake_client)
+
+
+# ---------------------------------------------------------------------------
+# Ownership transfer: a PRIMARY board's posting takes over a secondary-owned
+# row in place (same id), replacing its content.
+# ---------------------------------------------------------------------------
+
+_EA_HINTS = {"airtable_id": "recX", "opportunity_types": ["Full-time"]}
+
+
+def _seed_ea_row(fake_client, *, url="https://jobs.80000hours.org/head-of-data", status="enriched",
+                 description="EA board's short AI summary.", org="GiveDirectly", title="Head of Data",
+                 enrichment=None, job_id="job-ea"):
+    fake_client.seed("jobs", [{
+        "id": job_id, "canonical_url": normalize_job_url(url), "source_board": "ea_board",
+        "org": org, "title": title, "content_hash": content_hash(description),
+        "raw_description": description, "location_field": "London, UK", "status": status,
+        "first_seen": "2025-12-01T00:00:00+00:00", "last_seen": _OLD_SEEN,
+        "enrichment": enrichment if enrichment is not None else {"summary": "x"},
+        "reenrich_requested_at": None, "source_hints": _EA_HINTS,
+    }])
+
+
+def test_transfer_url_match_updates_in_place_and_queues_enrichment(fake_client, caplog):
+    _seed_ea_row(fake_client)
+    p = _posting(description="80k's full description, much longer than the EA summary.")
+
+    with caplog.at_level("INFO"):
+        counts = ingest([p], client=fake_client, secondary_boards=_SECONDARY)
+
+    assert counts == IngestCounts(ingested=1, secondary_ownership_transfers=1)
+    [row] = fake_client.table("jobs").rows
+    assert row["id"] == "job-ea"
+    assert row["source_board"] == "80000_hours"
+    assert row["raw_description"] == p.description
+    assert row["content_hash"] == content_hash(p.description)
+    assert row["location_field"] == p.location_field
+    assert row["status"] == "pending_enrich"
+    assert row["first_seen"] == "2025-12-01T00:00:00+00:00"
+    assert row["last_seen"] != _OLD_SEEN
+    assert row["source_hints"] == _EA_HINTS
+    assert row["canonical_url"] == normalize_job_url(p.url)
+    assert fake_client.table("jobs").insert_calls == []
+    assert fake_client.table("job_aliases").rows == []
+    assert any("from_board=ea_board to_board=80000_hours match_type=url" in r.getMessage() and "job-ea" in r.getMessage()
+               for r in caplog.records)
+
+
+def test_transfer_org_title_match_updates_in_place_repoints_url_and_aliases_old(fake_client, caplog):
+    _seed_ea_row(fake_client, url="https://docs.google.com/document/d/abc", org="givedirectly ", title="HEAD of data")
+    p = _posting(url="https://jobs.lever.co/givedirectly/123", description="80k's full description.")
+
+    with caplog.at_level("INFO"):
+        counts = ingest([p], client=fake_client, secondary_boards=_SECONDARY)
+
+    assert counts == IngestCounts(ingested=1, secondary_ownership_transfers=1)
+    [row] = fake_client.table("jobs").rows
+    assert row["id"] == "job-ea"
+    assert row["source_board"] == "80000_hours"
+    assert row["canonical_url"] == normalize_job_url(p.url)
+    assert (row["org"], row["title"]) == ("GiveDirectly", "Head of Data")
+    assert row["raw_description"] == p.description
+    assert row["status"] == "pending_enrich"
+    assert row["source_hints"] == _EA_HINTS
+    [alias] = fake_client.table("job_aliases").rows
+    assert alias == {"alias_url": normalize_job_url("https://docs.google.com/document/d/abc"),
+                     "job_id": "job-ea", "source_board": "ea_board"}
+    assert any("match_type=org_title" in r.getMessage() for r in caplog.records)
+
+
+def test_transfer_identical_description_keeps_status(fake_client):
+    p = _posting()
+    _seed_ea_row(fake_client, description=p.description, status="enriched")
+
+    counts = ingest([p], client=fake_client, secondary_boards=_SECONDARY)
+
+    assert counts.secondary_ownership_transfers == 1
+    [row] = fake_client.table("jobs").rows
+    assert row["source_board"] == "80000_hours"
+    assert row["status"] == "enriched"
+
+
+def test_transfer_reopens_closed_secondary_row(fake_client):
+    p = _posting()
+    _seed_ea_row(fake_client, description=p.description, status="closed")
+
+    counts = ingest([p], client=fake_client, secondary_boards=_SECONDARY)
+
+    assert counts == IngestCounts(ingested=1, secondary_ownership_transfers=1)
+    row = fake_client.table("jobs").rows[0]
+    assert row["status"] == "enriched"  # has enrichment, content unchanged
+    assert row["source_board"] == "80000_hours"
+
+
+def test_transfer_reopens_closed_secondary_row_with_changed_content_as_pending(fake_client):
+    _seed_ea_row(fake_client, status="closed")
+
+    ingest([_posting(description="New 80k text.")], client=fake_client, secondary_boards=_SECONDARY)
+
+    assert fake_client.table("jobs").rows[0]["status"] == "pending_enrich"
+
+
+def test_transfer_happens_once_first_primary_in_order_wins(fake_client):
+    _seed_ea_row(fake_client)
+    p80k = _posting(description="80k's version.")
+    ppg = _posting(source_board="probably_good", description="PG's version.")
+
+    counts = ingest([p80k, ppg], client=fake_client, secondary_boards=_SECONDARY)
+
+    assert counts.secondary_ownership_transfers == 1
+    assert counts.cross_board == 1  # PG then sees an 80k-owned row: ordinary primary-to-primary touch
+    [row] = fake_client.table("jobs").rows
+    assert row["source_board"] == "80000_hours"
+    assert row["raw_description"] == "80k's version."
+    assert len(fake_client.table("jobs").upsert_calls) == 1
+
+
+def test_transfer_once_when_first_matches_by_url_and_second_by_org_title(fake_client):
+    _seed_ea_row(fake_client)
+    p80k = _posting(description="80k's version.")
+    ppg = _posting(source_board="probably_good", url="https://pg.example.org/other-url", description="PG.")
+
+    counts = ingest([p80k, ppg], client=fake_client, secondary_boards=_SECONDARY)
+
+    assert counts.secondary_ownership_transfers == 1
+    assert counts.aliased == 1  # PG's org/title sighting aliases to the now-80k-owned row
+    assert fake_client.table("jobs").rows[0]["source_board"] == "80000_hours"
+
+
+def test_ea_posting_after_transfer_in_same_run_is_a_noop(fake_client):
+    _seed_ea_row(fake_client)
+    counts = ingest([_posting(description="80k."), _ea_posting(description="EA summary again.")],
+                    client=fake_client, secondary_boards=_SECONDARY)
+
+    assert counts.secondary_ownership_transfers == 1 and counts.secondary_overlap_noop == 1
+    row = fake_client.table("jobs").rows[0]
+    assert row["raw_description"] == "80k." and row["source_hints"] == _EA_HINTS
+
+
+def test_primary_to_primary_first_seen_precedence_unchanged(fake_client):
+    _seed_owned(fake_client, _posting(), board="probably_good")
+    p = _posting(description="80k's different formatting.")
+
+    counts = ingest([p], client=fake_client, secondary_boards=_SECONDARY)
+
+    assert counts == IngestCounts(ingested=1, cross_board=1)
+    row = fake_client.table("jobs").rows[0]
+    assert row["source_board"] == "probably_good"
+    assert row["raw_description"] == _posting().description
+
+
+def test_no_transfer_without_secondary_boards_configured(fake_client):
+    _seed_ea_row(fake_client)
+
+    counts = ingest([_posting(description="80k.")], client=fake_client)
+
+    assert counts.secondary_ownership_transfers == 0
+    assert counts.cross_board == 1
+    assert fake_client.table("jobs").rows[0]["source_board"] == "ea_board"
+
+
+def test_restricted_board_never_takes_over_secondary_row(fake_client):
+    _seed_ea_row(fake_client)
+
+    counts = ingest([_posting(source_board="iap", description="IAP text.")], client=fake_client,
+                    secondary_boards=_SECONDARY)
+
+    assert counts.secondary_ownership_transfers == 0
+    assert fake_client.table("jobs").rows[0]["source_board"] == "ea_board"
+
+
+def test_transfer_dry_run_counts_without_writing(fake_client):
+    _seed_ea_row(fake_client)
+    _seed_ea_row(fake_client, url="https://docs.google.com/document/d/zzz", title="Ops Lead", job_id="job-ea-2")
+    postings = [
+        _posting(description="80k."),
+        _posting(url="https://jobs.lever.co/gd/9", title="Ops Lead", source_board="probably_good"),
+    ]
+
+    counts = ingest(postings, client=fake_client, dry_run=True, secondary_boards=_SECONDARY)
+
+    assert counts == IngestCounts(ingested=2, secondary_ownership_transfers=2)
+    _assert_nothing_written(fake_client)
+    assert {r["source_board"] for r in fake_client.table("jobs").rows} == {"ea_board"}
 
