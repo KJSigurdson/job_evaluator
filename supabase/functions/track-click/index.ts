@@ -55,6 +55,29 @@ function constantTimeEquals(a: string, b: string): boolean {
   return timingSafeEqual(bufA, bufB);
 }
 
+// Tag the outbound redirect so digest clicks show up as campaign traffic
+// (utm_source=digest, utm_medium=email) instead of "direct" in the
+// destination's analytics. The UTM pair is appended to the query string as
+// raw text — existing params are preserved byte-for-byte (deliberately NOT
+// via URLSearchParams.set(), which re-serializes the whole query and can
+// rewrite encodings like %20 -> + that some ATS links depend on) — and any
+// #fragment stays at the end. A canonical_url that doesn't parse as an
+// absolute URL is returned unchanged rather than blocking the redirect.
+const DIGEST_UTM = "utm_source=digest&utm_medium=email";
+
+function withDigestUtm(target: string): string {
+  try {
+    new URL(target); // validity check only
+  } catch {
+    return target;
+  }
+  const hashIndex = target.indexOf("#");
+  const base = hashIndex === -1 ? target : target.slice(0, hashIndex);
+  const fragment = hashIndex === -1 ? "" : target.slice(hashIndex);
+  const sep = !base.includes("?") ? "?" : (base.endsWith("?") || base.endsWith("&")) ? "" : "&";
+  return `${base}${sep}${DIGEST_UTM}${fragment}`;
+}
+
 function redirect(url: string): Response {
   return new Response(null, { status: 302, headers: { Location: url } });
 }
@@ -137,5 +160,5 @@ Deno.serve(async (req: Request) => {
     console.error(`track-click: event logging threw for match_id=${matchId}`);
   }
 
-  return redirect(job.canonical_url);
+  return redirect(withDigestUtm(job.canonical_url));
 });

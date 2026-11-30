@@ -69,6 +69,10 @@ on:
           - normal
           - continue
         default: normal
+      cost_since:
+        description: "Cost ingestion backfill start day YYYY-MM-DD (leave empty for the default last-3-days window)"
+        type: string
+        default: ""
 
 concurrency:
   group: ${{ github.workflow }}
@@ -152,3 +156,19 @@ jobs:
           [ -n "${{ inputs.only_user_id }}" ]    && ARGS="$ARGS --only-user-id ${{ inputs.only_user_id }}"
           [ "${{ inputs.mode }}" = "continue" ]  && ARGS="$ARGS --skip-fetch"
           python -m src.pipeline_v2 $ARGS
+
+      # Anthropic cost -> public.daily_api_cost. Runs after the pipeline
+      # whatever its outcome (always()), and can never fail the run
+      # (continue-on-error) — cost ingestion is observability only.
+      - name: Ingest Anthropic costs
+        if: always()
+        continue-on-error: true
+        env:
+          ANTHROPIC_ADMIN_KEY:         ${{ secrets.ANTHROPIC_ADMIN_KEY }}
+          SUPABASE_URL:                ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY:   ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          COST_SINCE:                  ${{ inputs.cost_since }}
+        run: |
+          ARGS=""
+          [ -n "$COST_SINCE" ] && ARGS="--since $COST_SINCE"
+          python -m src.ingest_costs $ARGS

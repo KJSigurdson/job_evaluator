@@ -169,6 +169,20 @@ class _FakeQuery:
             self._table.rows.extend(dict(r) for r in rows)
             return _FakeResponse([dict(r) for r in rows])
 
+        if self._op == "delete":
+            matched = self._table.rows
+            for kind, col, val in self._filters:
+                if kind == "eq":
+                    matched = [r for r in matched if r.get(col) == val]
+                elif kind == "in":
+                    matched = [r for r in matched if r.get(col) in val]
+                else:
+                    raise NotImplementedError(f"delete filter {kind!r}")
+            self._table.delete_calls.append(list(self._filters))
+            ids = {id(r) for r in matched}
+            self._table.rows = [r for r in self._table.rows if id(r) not in ids]
+            return _FakeResponse([dict(r) for r in matched])
+
         raise NotImplementedError(self._op)
 
 
@@ -178,6 +192,7 @@ class _FakeTable:
         self.upsert_calls: list[list[dict]] = []  # one entry (list of rows) per .upsert().execute() call
         self.update_calls: list[dict] = []  # one entry (payload dict) per .update().execute() call
         self.insert_calls: list[list[dict]] = []  # one entry (list of rows) per .insert().execute() call
+        self.delete_calls: list[list[tuple]] = []  # one entry (the filters) per .delete().execute() call
         self.in_call_sizes: list[tuple[str, int]] = []  # (column, len(values)) per .in_() call, any op
         self.gte_calls: list[tuple[str, object]] = []  # (column, value) per .gte() call — value's TYPE matters, see .gte()
         self.raise_on_execute: dict[str, Exception] = {}  # op ("insert"/"upsert"/"update"/"select") -> exception to raise on .execute()
@@ -193,6 +208,9 @@ class _FakeTable:
 
     def insert(self, payload: dict) -> _FakeQuery:
         return _FakeQuery(self, "insert", payload=payload)
+
+    def delete(self) -> _FakeQuery:
+        return _FakeQuery(self, "delete")
 
 
 class _FakeRpcCall:
