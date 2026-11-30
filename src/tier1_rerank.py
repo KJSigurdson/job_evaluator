@@ -24,9 +24,9 @@ submission. "{uuid}_{int}" is well under the Batches API's 64-character
 custom_id cap. Separator is '_', NOT ':' — confirmed for real: the Batches
 API rejects the WHOLE .create() call with a 400 invalid_request_error if
 even one custom_id doesn't match ^[a-zA-Z0-9_-]{1,64}$, and ':' isn't in
-that character class. '_' is unambiguous to split back out (see
-_split_custom_id) because a UUID's own hyphens are the only punctuation it
-can contain — never an underscore.
+that character class. The user_id is never parsed back out of the
+custom_id: results are attributed via the batch's request-time manifest,
+keyed by custom_id (see _write_verdicts).
 
 Non-blocking via src.batch_poll.resume_or_submit, same as src/enrich_jobs.py
 — exhausting the poll budget returns status='pending', NEVER raises;
@@ -267,25 +267,15 @@ def _build_manifest(chunks_by_custom_id: dict[str, tuple[str, list[dict]]], user
     }
 
 
-def _split_custom_id(custom_id: str) -> str:
-    """custom_id = f'{user_id}_{chunk_index}' — a UUID's own punctuation is
-    hyphens only, never an underscore, so partitioning on the LAST '_' is
-    unambiguous: everything before it is the user_id, regardless of how
-    many hyphens that UUID has. Deliberately explicit about this (rpartition
-    on '_', not '-') rather than relying on "a plain split happens to work
-    here" — see this module's docstring on why ':' isn't usable at all
-    (Anthropic's custom_id charset is ^[a-zA-Z0-9_-]{1,64}$, no colon)."""
-    user_id, _, _chunk_index = custom_id.rpartition("_")
-    return user_id
-
-
 def _process_chunk_results(results: dict) -> dict:
-    """results: {custom_id: raw_dict}. Returns {"scores_by_user":
-    {user_id: [JobScore, ...]} (merged across every chunk that parsed
-    successfully for that user), "parse_failures": {custom_id: error},
-    "input_tokens": int, "output_tokens": int}. Pure — no I/O — shared by the
-    live path, reprocess_staged(), and apply_drained_batch()."""
-    scores_by_user: dict[str, list[JobScore]] = {}
+    """results: {custom_id: raw_dict}. Returns {"scores_by_custom_id":
+    {custom_id: [JobScore, ...]} (one entry per chunk that parsed
+    successfully — kept per chunk, NOT merged per user, so _write_verdicts
+    can validate each response against exactly the job set THAT request
+    sent), "parse_failures": {custom_id: error}, "input_tokens": int,
+    "output_tokens": int}. Pure — no I/O — shared by the live path,
+    reprocess_staged(), and apply_drained_batch()."""
+    scores_by_custom_id: dict[str, list[JobScore]] = {}
     parse_failures: dict[str, str] = {}
     total_input_tokens = 0
     total_output_tokens = 0
@@ -296,21 +286,24 @@ def _process_chunk_results(results: dict) -> dict:
             total_input_tokens += usage["input_tokens"]
             total_output_tokens += usage["output_tokens"]
         if output is not None:
-            user_id = _split_custom_id(custom_id)
-            scores_by_user.setdefault(user_id, []).extend(output.scores)
+            scores_by_custom_id[custom_id] = list(output.scores)
         else:
             parse_failures[custom_id] = error
 
     return {
-        "scores_by_user": scores_by_user, "parse_failures": parse_failures,
+        "scores_by_custom_id": scores_by_custom_id, "parse_failures": parse_failures,
         "input_tokens": total_input_tokens, "output_tokens": total_output_tokens,
     }
 
 
-def _write_verdicts(client, scores_by_user: dict[str, list[JobScore]], batch_id: str) -> int:
-    """Upsert tier1_verdicts for every (user_id, score.job_id) in
-    *scores_by_user* — every score, above AND below threshold (Tier 2's own
-    threshold filtering happens later, reading this table, not here).
+_LOG_EXAMPLES = 5  # max examples per anomaly kind in _write_verdicts' WARNING lines
+
+
+def _write_verdicts(client, scores_by_custom_id: dict[str, list[JobScore]], batch_id: str) -> int:
+    """Upsert tier1_verdicts for every score in *scores_by_custom_id*
+    ({custom_id: [JobScore, ...]}, see _process_chunk_results) — every
+    score, above AND below threshold (Tier 2's own threshold filtering
+    happens later, reading this table, not here).
 
     job_enriched_at/profile_content_hash come from *batch_id*'s own
     REQUEST-TIME manifest (src.supabase_client.fetch_batch_manifest) —
@@ -327,44 +320,83 @@ def _write_verdicts(client, scores_by_user: dict[str, list[JobScore]], batch_id:
     original request — the manifest is the only durable record of what was
     actually sent.
 
-    A batch submitted without a manifest (shouldn't happen for this module
-    going forward, but possible for one in flight across the migration
-    that adds the manifest column) yields no job_enriched_at/
-    profile_content_hash for anything — every score is skipped rather than
-    guessed at. A score whose job_id isn't in its own chunk's manifest
-    entry (shouldn't happen — the manifest is built from the exact same
-    job_cards the request was built from) is likewise skipped. Returns the
+    LLM output is validated per REQUEST, against that custom_id's own
+    manifest entry (its user_id and the exact job set it sent):
+      - a returned job_id that request never sent is dropped (logged) — never
+        attributed via some other chunk's/user's manifest entry;
+      - a (user_id, job_id) returned more than once is written once: the
+        FIRST occurrence in (sorted custom_id, response order) wins, the rest
+        are dropped (WARNING with examples). Confirmed for real 2026-11-30:
+        Haiku returned one job twice in a 40-card chunk (and skipped another)
+        and the whole upsert died with Postgres 21000 "ON CONFLICT DO UPDATE
+        command cannot affect row a second time" — losing every verdict in
+        the batch, not just the duplicate;
+      - a sent job the response never scored gets no verdict (logged) — it
+        stays unverdicted, so the next run's Phase A simply offers it again.
+    A batch with no manifest, or a custom_id absent from it, yields no
+    verdicts for those scores — skipped rather than guessed at. Returns the
     count actually written.
     """
     manifest = fetch_batch_manifest(client, batch_id) or {}
-    enriched_at_by_job: dict[str, str] = {}
-    hash_by_user: dict[str, str | None] = {}
-    for entry in manifest.values():
-        hash_by_user[entry["user_id"]] = entry.get("profile_content_hash")
-        enriched_at_by_job.update(entry.get("jobs") or {})
 
     now = datetime.now(timezone.utc).isoformat()
-    payloads = []
-    skipped = 0
-    for user_id, scores in scores_by_user.items():
+    payload_by_key: dict[tuple[str, str], dict] = {}
+    no_manifest = 0
+    unknown: list[tuple[str, str]] = []                 # (custom_id, job_id)
+    duplicates: list[tuple[str, str, int, int]] = []    # (custom_id, job_id, kept score, dropped score)
+    missing: list[tuple[str, str]] = []                 # (custom_id, job_id)
+
+    for custom_id in sorted(scores_by_custom_id):
+        scores = scores_by_custom_id[custom_id]
+        entry = manifest.get(custom_id)
+        if entry is None:
+            no_manifest += len(scores)
+            continue
+        user_id = entry["user_id"]
+        sent_jobs: dict[str, str] = entry.get("jobs") or {}
+        returned: set[str] = set()
         for score in scores:
-            if score.job_id not in enriched_at_by_job:
-                skipped += 1
+            if score.job_id not in sent_jobs:
+                unknown.append((custom_id, score.job_id))
                 continue
-            payloads.append({
+            returned.add(score.job_id)
+            key = (user_id, score.job_id)
+            if key in payload_by_key:
+                duplicates.append((custom_id, score.job_id, payload_by_key[key]["score"], score.score))
+                continue
+            payload_by_key[key] = {
                 "user_id": user_id, "job_id": score.job_id, "score": score.score,
                 "rationale": {"reason": score.reason} if score.reason else {},
-                "job_enriched_at": enriched_at_by_job[score.job_id],
-                "profile_content_hash": hash_by_user.get(user_id),
+                "job_enriched_at": sent_jobs[score.job_id],
+                "profile_content_hash": entry.get("profile_content_hash"),
                 "batch_id": batch_id, "scored_at": now,
-            })
+            }
+        missing.extend((custom_id, job_id) for job_id in sent_jobs if job_id not in returned)
 
+    payloads = list(payload_by_key.values())
     if payloads:
         chunked_upsert(client.table("tier1_verdicts"), payloads, on_conflict="user_id,job_id")
-    if skipped:
+    if no_manifest:
         log.warning(
-            "_write_verdicts: skipped %d score(s) missing from batch %s's request-time manifest",
-            skipped, batch_id,
+            "_write_verdicts: skipped %d score(s) with no request-time manifest entry in batch %s",
+            no_manifest, batch_id,
+        )
+    if unknown:
+        log.warning(
+            "_write_verdicts: dropped %d score(s) for job_ids their request never sent (batch %s), e.g. %s",
+            len(unknown), batch_id, unknown[:_LOG_EXAMPLES],
+        )
+    if duplicates:
+        log.warning(
+            "_write_verdicts: dropped %d duplicate (user_id, job_id) score(s) in batch %s, kept the first "
+            "occurrence — e.g. (custom_id, job_id, kept_score, dropped_score) %s",
+            len(duplicates), batch_id, duplicates[:_LOG_EXAMPLES],
+        )
+    if missing:
+        log.warning(
+            "_write_verdicts: %d sent job(s) got no score in batch %s (left unverdicted; re-offered next "
+            "run), e.g. %s",
+            len(missing), batch_id, missing[:_LOG_EXAMPLES],
         )
     return len(payloads)
 
@@ -489,8 +521,8 @@ def rerank_tier1_batch(
         return {"status": "pending", "batch_id": outcome.batch_id, "request_counts": outcome.request_counts}
 
     round1 = _process_chunk_results(outcome.results)
-    round1_scores_by_user = round1["scores_by_user"]
-    round2_scores_by_user: dict[str, list[JobScore]] = {}
+    round1_scores = round1["scores_by_custom_id"]
+    round2_scores: dict[str, list[JobScore]] = {}
     total_input_tokens = round1["input_tokens"]
     total_output_tokens = round1["output_tokens"]
     total_api_calls = len(requests)
@@ -527,7 +559,7 @@ def rerank_tier1_batch(
         else:
             retry_batch_id = retry_outcome.batch_id
             round2 = _process_chunk_results(retry_outcome.results)
-            round2_scores_by_user = round2["scores_by_user"]
+            round2_scores = round2["scores_by_custom_id"]
             total_input_tokens += round2["input_tokens"]
             total_output_tokens += round2["output_tokens"]
             final_failures = {cid: f"{err} (retry)" for cid, err in round2["parse_failures"].items()}
@@ -550,9 +582,9 @@ def rerank_tier1_batch(
     # each one's manifest lives under its own batch_submissions row, and a
     # chunk retried in round 2 was scored against the retry batch's request,
     # not round 1's (which is exactly the chunk that failed to parse).
-    written = _write_verdicts(client, round1_scores_by_user, outcome.batch_id)
-    if round2_scores_by_user:
-        written += _write_verdicts(client, round2_scores_by_user, retry_batch_id)
+    written = _write_verdicts(client, round1_scores, outcome.batch_id)
+    if round2_scores:
+        written += _write_verdicts(client, round2_scores, retry_batch_id)
     mark_batch_results_processed(client, outcome.batch_id, list(outcome.results.keys()))
 
     now = datetime.now(timezone.utc).isoformat()
@@ -603,7 +635,7 @@ def apply_drained_batch(client, results: dict, *, batch_id: str) -> dict:
     for custom_id, error in round_result["parse_failures"].items():
         log.error("apply_drained_batch: chunk %s permanently failed parsing while draining: %s", custom_id, error)
 
-    written = _write_verdicts(client, round_result["scores_by_user"], batch_id)
+    written = _write_verdicts(client, round_result["scores_by_custom_id"], batch_id)
     mark_batch_results_processed(client, batch_id, list(results.keys()))
 
     log.info("tier1 apply_drained_batch: batch %s -> %d verdict(s) written, %d failed", batch_id, written, len(round_result["parse_failures"]))
@@ -634,7 +666,7 @@ def reprocess_staged(client, batch_id: str) -> dict:
     for custom_id, error in round_result["parse_failures"].items():
         log.error("reprocess_staged: chunk %s permanently failed Tier 1 rerank: %s", custom_id, error)
 
-    written = _write_verdicts(client, round_result["scores_by_user"], batch_id)
+    written = _write_verdicts(client, round_result["scores_by_custom_id"], batch_id)
     mark_batch_results_processed(client, batch_id, list(results.keys()))
 
     log.info(

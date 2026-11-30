@@ -275,7 +275,7 @@ def _score(job_id="job-1", score=80, reason="good fit"):
 def test_write_verdicts_upserts_using_batch_manifest(fake_client):
     _seed_manifest(fake_client, "batch_1", jobs={"job-1": "2026-10-01T00:00:00+00:00"})
 
-    written = _write_verdicts(fake_client, {"u1": [_score("job-1", 80, "good fit")]}, "batch_1")
+    written = _write_verdicts(fake_client, {"u1_0": [_score("job-1", 80, "good fit")]}, "batch_1")
 
     assert written == 1
     [row] = fake_client.table("tier1_verdicts").rows
@@ -297,7 +297,7 @@ def test_write_verdicts_ignores_current_jobs_table_entirely(fake_client):
     _seed_manifest(fake_client, "batch_1", jobs={"job-1": "2026-10-01T00:00:00+00:00"})
     fake_client.seed("jobs", [{"id": "job-1", "enriched_at": "2026-10-20T00:00:00+00:00"}])
 
-    _write_verdicts(fake_client, {"u1": [_score("job-1", 80, "good fit")]}, "batch_1")
+    _write_verdicts(fake_client, {"u1_0": [_score("job-1", 80, "good fit")]}, "batch_1")
 
     [row] = fake_client.table("tier1_verdicts").rows
     assert row["job_enriched_at"] == "2026-10-01T00:00:00+00:00"
@@ -308,7 +308,7 @@ def test_write_verdicts_writes_below_threshold_scores_too(fake_client):
     threshold filtering reads this table later, it doesn't gate writes here."""
     _seed_manifest(fake_client, "batch_1", jobs={"job-1": "2026-10-01T00:00:00+00:00"})
 
-    _write_verdicts(fake_client, {"u1": [_score("job-1", 12, "poor fit")]}, "batch_1")
+    _write_verdicts(fake_client, {"u1_0": [_score("job-1", 12, "poor fit")]}, "batch_1")
 
     [row] = fake_client.table("tier1_verdicts").rows
     assert row["score"] == 12
@@ -320,7 +320,7 @@ def test_write_verdicts_skips_score_missing_from_manifest(fake_client):
     built from) is skipped rather than guessed at from current `jobs` state."""
     _seed_manifest(fake_client, "batch_1", jobs={"job-1": "2026-10-01T00:00:00+00:00"})
 
-    written = _write_verdicts(fake_client, {"u1": [_score("some-other-job")]}, "batch_1")
+    written = _write_verdicts(fake_client, {"u1_0": [_score("some-other-job")]}, "batch_1")
 
     assert written == 0
     assert fake_client.table("tier1_verdicts").rows == []
@@ -330,7 +330,7 @@ def test_write_verdicts_no_manifest_for_batch_skips_everything(fake_client):
     """A batch_id with no batch_submissions row at all (or no manifest
     column set) yields no verdicts — never falls back to current `jobs`/
     `profiles` state."""
-    written = _write_verdicts(fake_client, {"u1": [_score("job-1")]}, "batch_unknown")
+    written = _write_verdicts(fake_client, {"u1_0": [_score("job-1")]}, "batch_unknown")
 
     assert written == 0
     assert fake_client.table("tier1_verdicts").rows == []
@@ -338,6 +338,101 @@ def test_write_verdicts_no_manifest_for_batch_skips_everything(fake_client):
 
 def test_write_verdicts_noop_on_empty_input(fake_client):
     assert _write_verdicts(fake_client, {}, "batch_1") == 0
+
+
+# ---------------------------------------------------------------------------
+# _write_verdicts — per-request validation of LLM output (2026-11-30 incident:
+# Haiku returned one job_id twice in a chunk, the upsert hit Postgres 21000
+# and every verdict in the batch was lost).
+# ---------------------------------------------------------------------------
+
+_T = "2026-10-01T00:00:00+00:00"
+
+
+def test_write_verdicts_dedupes_duplicate_job_in_one_response_keeps_first(fake_client, caplog):
+    _seed_manifest(fake_client, "batch_1", jobs={"job-1": _T, "job-2": _T, "job-3": _T})
+    scores = [_score("job-1", 40, "first"), _score("job-2", 70), _score("job-1", 90, "second")]
+
+    with caplog.at_level("WARNING"):
+        written = _write_verdicts(fake_client, {"u1_0": scores}, "batch_1")
+
+    assert written == 2
+    table = fake_client.table("tier1_verdicts")
+    [payload] = table.upsert_calls  # one upsert, no repeated (user_id, job_id) in it
+    assert sorted(r["job_id"] for r in payload) == ["job-1", "job-2"]
+    row = next(r for r in table.rows if r["job_id"] == "job-1")
+    assert (row["score"], row["rationale"]) == (40, {"reason": "first"})
+    msgs = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert any("1 duplicate (user_id, job_id)" in m and "job-1" in m for m in msgs)
+    assert any("1 sent job(s) got no score" in m and "job-3" in m for m in msgs)
+
+
+def test_write_verdicts_dedupe_is_deterministic_across_chunks(fake_client):
+    """Same (user, job) from two chunks of one user (chunks never overlap in
+    practice, but the guard is on the write): the first custom_id in sorted
+    order wins, regardless of dict insertion order."""
+    _seed_manifest(fake_client, "batch_1", entries={
+        "u1_0": {"user_id": "u1", "profile_content_hash": "h", "jobs": {"job-1": _T}},
+        "u1_1": {"user_id": "u1", "profile_content_hash": "h", "jobs": {"job-1": _T}},
+    })
+
+    _write_verdicts(fake_client, {"u1_1": [_score("job-1", 10)], "u1_0": [_score("job-1", 55)]}, "batch_1")
+
+    [row] = fake_client.table("tier1_verdicts").rows
+    assert row["score"] == 55
+
+
+def test_write_verdicts_drops_job_id_not_sent_in_that_request(fake_client, caplog):
+    """job-2 was sent to u2's chunk, not u1's: a u1 response naming it must be
+    dropped, never attributed via another chunk's manifest entry."""
+    _seed_manifest(fake_client, "batch_1", entries={
+        "u1_0": {"user_id": "u1", "profile_content_hash": "h1", "jobs": {"job-1": _T}},
+        "u2_0": {"user_id": "u2", "profile_content_hash": "h2", "jobs": {"job-2": _T}},
+    })
+
+    with caplog.at_level("WARNING"):
+        written = _write_verdicts(fake_client, {"u1_0": [_score("job-1"), _score("job-2")]}, "batch_1")
+
+    assert written == 1
+    assert [(r["user_id"], r["job_id"]) for r in fake_client.table("tier1_verdicts").rows] == [("u1", "job-1")]
+    assert any("job_ids their request never sent" in r.getMessage() and "('u1_0', 'job-2')" in r.getMessage()
+               for r in caplog.records)
+
+
+def test_write_verdicts_user_id_comes_from_manifest_entry(fake_client):
+    _seed_manifest(fake_client, "batch_1", entries={
+        "u1_0": {"user_id": "u1", "profile_content_hash": "h1", "jobs": {"job-1": _T}},
+    })
+
+    _write_verdicts(fake_client, {"u1_0": [_score("job-1")]}, "batch_1")
+
+    [row] = fake_client.table("tier1_verdicts").rows
+    assert (row["user_id"], row["profile_content_hash"]) == ("u1", "h1")
+
+
+def test_write_verdicts_skips_custom_id_absent_from_manifest(fake_client):
+    _seed_manifest(fake_client, "batch_1", jobs={"job-1": _T})  # only u1_0
+
+    assert _write_verdicts(fake_client, {"u1_7": [_score("job-1")]}, "batch_1") == 0
+    assert fake_client.table("tier1_verdicts").rows == []
+
+
+def test_reprocess_staged_survives_duplicate_job_in_staged_response(fake_client):
+    """End-to-end recovery shape of the 2026-11-30 incident: staged raw
+    results with a duplicated job_id reprocess cleanly."""
+    _seed_manifest(fake_client, "batch_1", jobs={"job-1": _T, "job-2": _T})
+    dup = {"scores": [{"job_id": "job-1", "score": 42, "reason": "r"}, {"job_id": "job-1", "score": 42, "reason": "r"}]}
+    fake_client.seed("batch_results", [{
+        "batch_id": "batch_1", "custom_id": "u1_0", "processed": False,
+        "raw": _FakeSucceededResult(_block(dup)).model_dump(mode="json"),
+    }])
+
+    result = reprocess_staged(fake_client, "batch_1")
+
+    assert result == {"selected": 1, "scored": 1, "failed": 0}
+    [row] = fake_client.table("tier1_verdicts").rows
+    assert row["job_id"] == "job-1"
+    assert all(r["processed"] for r in fake_client.table("batch_results").rows)
 
 
 # ---------------------------------------------------------------------------
@@ -518,7 +613,8 @@ def test_rerank_tier1_batch_covers_multiple_users_in_one_batch(fake_client):
     assert user_ids == {"u1", "u2"}
 
 
-def test_rerank_tier1_batch_multiple_chunks_for_one_user_in_one_batch(fake_client):
+def test_rerank_tier1_batch_multiple_chunks_for_one_user_in_one_batch(fake_client, monkeypatch):
+    monkeypatch.setattr(tier1_rerank, "_CHUNK_SIZE", 1)  # 2 cards -> 2 real chunks, u1_0 and u1_1
     cards = [_job_card("job-1", enriched_at="t1"), _job_card("job-2", enriched_at="t1")]
     anthropic_client = _FakeAnthropicClient(rounds=[
         [
@@ -531,11 +627,9 @@ def test_rerank_tier1_batch_multiple_chunks_for_one_user_in_one_batch(fake_clien
         fake_client, anthropic_client,
         user_requests={"u1": {"profile": _profile(), "gate_constraints": {}, "profile_content_hash": "hash-abc", "job_cards": cards}},
     )
-    # Force two chunks by monkeypatching _CHUNK_SIZE would be cleaner, but the
-    # test above (test_chunk_user_requests_splits_at_40) already covers the
-    # actual chunk-size boundary; here we just confirm two results merge into
-    # one user's verdict set correctly within a single batch.
+    # Two chunks' results merge into one user's verdict set within a single batch.
     assert result["scored"] == 2
+    assert {r["job_id"] for r in fake_client.table("tier1_verdicts").rows} == {"job-1", "job-2"}
 
 
 def test_rerank_tier1_batch_empty_user_requests_still_checks_for_outstanding(fake_client):
