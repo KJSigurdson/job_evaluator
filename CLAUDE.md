@@ -39,6 +39,13 @@ src/
     eighty_thousand_hours.py      # wraps src.sources.eightyk.fetch_raw_hits()
     probably_good.py              # wraps src.sources.probablygood.fetch_raw_hits()
     iap.py                        # wraps src.sources.iap.fetch_raw_rows()
+    ea_board.py                   # EA Opportunities Board (GET /api/opportunities, one JSON array). SECONDARY
+                                   # board (SourceAdapter.secondary=True, registered LAST): ingest treats a
+                                   # sighting of a job another board owns (URL or org/title) as a full no-op —
+                                   # no last_seen bump, no reopen, no content change, no alias. Filters by type/
+                                   # deadline/120-day staleness in the adapter; sets JobPosting.source_hints
+                                   # (-> jobs.source_hints, written in ingest's own last upsert; not yet read
+                                   # by enrichment)
   ingest.py                       # dedup/alias JobPostings into `jobs`/`job_aliases` (canonical_url exact match ->
                                    # update-in-place on content change; org/title fuzzy match -> job_aliases row,
                                    # not a new jobs row); writes run_metrics per-board counts

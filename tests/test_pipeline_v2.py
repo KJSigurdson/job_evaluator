@@ -1010,20 +1010,58 @@ def test_adapter_registry_80k_probably_good_and_aac_are_enabled():
     assert entries[AACAdapter] is True
 
 
-def test_adapter_registry_aac_is_last():
+def test_adapter_registry_ea_board_is_last_aac_second_to_last():
+    """ea_board LAST (secondary board — its no-op checks must see every
+    primary board's sightings first); AAC keeps its place last among the
+    primary boards."""
     from src.adapters.aac import AACAdapter
-    assert pipeline_v2._ADAPTER_REGISTRY[-1][0] is AACAdapter
+    from src.adapters.ea_board import EABoardAdapter
+    assert pipeline_v2._ADAPTER_REGISTRY[-1] == (EABoardAdapter, True)
+    assert pipeline_v2._ADAPTER_REGISTRY[-2][0] is AACAdapter
 
 
 def test_adapters_derived_list_excludes_disabled_iap():
     from src.adapters.iap import IAPAdapter
     assert IAPAdapter not in pipeline_v2._ADAPTERS
-    assert len(pipeline_v2._ADAPTERS) == 3
+    assert len(pipeline_v2._ADAPTERS) == 4
 
 
-def test_adapters_derived_list_has_aac_last():
-    from src.adapters.aac import AACAdapter
-    assert pipeline_v2._ADAPTERS[-1] is AACAdapter
+def test_adapters_derived_list_has_ea_board_last():
+    from src.adapters.ea_board import EABoardAdapter
+    assert pipeline_v2._ADAPTERS[-1] is EABoardAdapter
+
+
+def test_only_ea_board_is_secondary():
+    secondary = [cls for cls in pipeline_v2._ADAPTERS if getattr(cls, "secondary", False)]
+    assert [cls.source_board for cls in secondary] == ["ea_board"]
+
+
+def test_run_passes_secondary_boards_to_ingest(fake_client, monkeypatch):
+    _seed_active_user(fake_client)
+    _patch_full_pipeline_noops(monkeypatch)
+    captured = {}
+
+    class _Primary:
+        source_board = "80000_hours"
+        def fetch(self):
+            from src.adapters.base import FetchResult
+            return FetchResult(postings=[], fetched=0, nb_hits=None, complete=True)
+
+    class _Secondary(_Primary):
+        source_board = "ea_board"
+        secondary = True
+
+    def fake_ingest(postings, **kwargs):
+        captured.update(kwargs)
+        from src.ingest import IngestCounts
+        return IngestCounts()
+
+    monkeypatch.setattr(pipeline_v2, "_ADAPTERS", [_Primary, _Secondary])
+    monkeypatch.setattr(pipeline_v2, "run_ingest", fake_ingest)
+
+    run(_client=fake_client, _anthropic_client=object())
+
+    assert captured["secondary_boards"] == frozenset({"ea_board"})
 
 
 def test_run_scheduled_mode_logs_active_and_skipped_adapters(fake_client, monkeypatch, caplog):

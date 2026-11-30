@@ -87,6 +87,7 @@ from datetime import datetime, timezone
 import anthropic
 
 from src.adapters.aac import AACAdapter
+from src.adapters.ea_board import EABoardAdapter
 from src.adapters.eighty_thousand_hours import EightyThousandHoursAdapter
 from src.adapters.iap import IAPAdapter
 from src.adapters.probably_good import ProbablyGoodAdapter
@@ -126,6 +127,12 @@ _ADAPTER_REGISTRY: list[tuple[type, bool]] = [
     # history, no production run yet) — if it ever needs to be pulled
     # quickly, every other board's fetch/ingest has already run first.
     (AACAdapter, True),
+    # ea_board LAST, after every primary board: it's a SECONDARY board
+    # (SourceAdapter.secondary — mostly re-lists 80k/PG), and ingest's
+    # secondary no-op checks ownership against by_url/by_org_title as they
+    # stand when its postings are reached, so primary boards' sightings this
+    # run (including brand-new inserts) must already be in place.
+    (EABoardAdapter, True),
 ]
 
 _ADAPTERS = [cls for cls, enabled in _ADAPTER_REGISTRY if enabled]
@@ -766,7 +773,11 @@ def run(
                     # against).
                     source_health_broken = _check_source_fetch_health(client, [cls.source_board for cls in _ADAPTERS])
 
-                ingest_counts_obj = run_ingest(postings, client=client, dry_run=dry_run, run_id=run_id, trigger=trigger)
+                secondary_boards = frozenset(cls.source_board for cls in _ADAPTERS if getattr(cls, "secondary", False))
+                ingest_counts_obj = run_ingest(
+                    postings, client=client, dry_run=dry_run, run_id=run_id, trigger=trigger,
+                    secondary_boards=secondary_boards,
+                )
                 ingest_counts = ingest_counts_obj.as_dict()
                 log.info("Ingest: %s", ingest_counts)
 

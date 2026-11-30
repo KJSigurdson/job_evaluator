@@ -18,6 +18,11 @@ class JobPosting:
     description: str
     location_field: str | None
     source_board: str
+    # Board-supplied structured metadata (e.g. ea_board's opportunity types,
+    # deadline, salary, source record id), persisted to jobs.source_hints.
+    # Optional, default None, so adapters that don't set it are unaffected —
+    # see src/ingest.py's hint_updates for how/when it's written.
+    source_hints: dict | None = None
 
 
 @dataclass
@@ -46,6 +51,14 @@ class SourceAdapter(abc.ABC):
     # SOURCE_BOARD constant) so pipeline_v2.py can log a source_fetch_log row
     # even when fetch() raises before returning anything.
     source_board: str
+
+    # A SECONDARY board mostly re-lists other boards' postings (ea_board). For
+    # a job already owned by another board, src/ingest.py does nothing on a
+    # secondary board's sighting — no last_seen bump, no reopen, no content
+    # update — so a secondary board can never keep a primary board's job alive
+    # or resurrect a closed one. New postings and the board's OWN rows get
+    # normal handling. Default False: every primary board is unaffected.
+    secondary: bool = False
 
     @abc.abstractmethod
     def fetch(self) -> FetchResult:

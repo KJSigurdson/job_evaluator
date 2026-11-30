@@ -123,6 +123,10 @@ class IngestCounts:
     reopened: int = 0      # status='closed' seen again -> 'enriched' or 'pending_enrich' (see src/closure.py)
     board_upgraded: int = 0  # a permitted board's sighting overrode a restricted board's stored version
                              # (same URL or, via org/title match, a different one) -> re-enrich queued
+    secondary_overlap_noop: int = 0  # secondary board saw a job (by URL or org/title) another board owns
+                                     # -> nothing written at all (see secondary_boards on ingest())
+    secondary_closed_noop: int = 0   # ...and that other board's row is status='closed' -> NOT reopened
+    hints_written: int = 0           # jobs rows whose source_hints this run writes (see hint_updates)
 
     def as_dict(self) -> dict:
         return {
@@ -130,6 +134,9 @@ class IngestCounts:
             "unchanged": self.unchanged, "aliased": self.aliased,
             "cross_board": self.cross_board, "minor_update": self.minor_update,
             "reopened": self.reopened, "board_upgraded": self.board_upgraded,
+            "secondary_overlap_noop": self.secondary_overlap_noop,
+            "secondary_closed_noop": self.secondary_closed_noop,
+            "hints_written": self.hints_written,
         }
 
 
@@ -193,6 +200,7 @@ def _write_unchanged_last_seen(client, canonical_urls: list[str], seen_at: str) 
 def ingest(
     postings: list[JobPosting], *, client, dry_run: bool = False,
     run_id: str | None = None, trigger: str | None = None,
+    secondary_boards: frozenset[str] = frozenset(),
 ) -> IngestCounts:
     """Ingest *postings* into `jobs`/`job_aliases`, batched, with dedup as described
     in this module's docstring. dry_run=True computes and returns the same
@@ -204,6 +212,16 @@ def ingest(
     (stage='ingest') — run_id ties every stage of one pipeline_v2 run together;
     trigger is 'scheduled' or 'manual' (see pipeline_v2.py). Both are optional
     (written as NULL) for standalone/CLI use outside pipeline_v2.
+
+    secondary_boards: source_boards whose adapters set SourceAdapter.secondary
+    (today: ea_board). A posting from one of these that matches a job OWNED BY
+    A DIFFERENT BOARD — by canonical_url or by org/title — is a complete no-op:
+    no last_seen bump, no reopen of a closed row, no content/board change, no
+    alias row (an alias would bump the owner's last_seen via the post-loop
+    alias touch below). Checked before every other branch, so it also
+    pre-empts the restricted-board upgrade. A secondary board's postings for
+    jobs it owns itself (or genuinely new ones) take the normal paths. Empty
+    by default, so every existing caller/board behaves exactly as before.
     """
     by_url, by_org_title, by_id = _fetch_existing_jobs(client)
 
@@ -235,6 +253,9 @@ def ingest(
                                                 # keyed by canonical_url and upserted on_conflict="canonical_url"
                                                 # (this one is upserted on_conflict="id" instead, since the url
                                                 # itself is what's changing).
+    new_job_boards: dict[str, str] = {}      # job_id -> source_board for rows inserted THIS run (absent from
+                                              # by_id by design — see the alias last_seen bump), so the
+                                              # secondary-board org/title check can still see their owner.
     alias_matched_job_ids: set[str] = set()  # job_ids the alias branch below resolved to this run — see
                                               # the post-loop last_seen bump: without it, a job only ever
                                               # seen via alias match (re-posted under a new URL every time)
@@ -251,6 +272,18 @@ def ingest(
 
         existing = by_url.get(canonical)
         if existing is not None:
+            if posting.source_board in secondary_boards and existing["source_board"] != posting.source_board:
+                # Secondary board re-listing another board's job: do nothing
+                # (see secondary_boards in the docstring). Deliberately before
+                # the reopen branch — a secondary board must never resurrect a
+                # job its owning board's closure already closed.
+                if existing.get("status") == "closed":
+                    counts.secondary_closed_noop += 1
+                    board_counts.secondary_closed_noop += 1
+                else:
+                    counts.secondary_overlap_noop += 1
+                    board_counts.secondary_overlap_noop += 1
+                continue
             if existing.get("status") == "closed":
                 # Seen again — reopen (see src/closure.py and this module's
                 # docstring). Checked before cross-board/hash comparisons:
@@ -461,6 +494,19 @@ def ingest(
 
         key = org_title_key(posting.org, posting.title)
         matched_job_id = by_org_title.get(key)
+        if matched_job_id is not None and posting.source_board in secondary_boards:
+            owner_row = by_id.get(matched_job_id)
+            owner_board = owner_row["source_board"] if owner_row is not None else new_job_boards.get(matched_job_id)
+            if owner_board != posting.source_board:
+                # Same no-op as the URL branch: no alias row, so the owner's
+                # last_seen is never bumped by a secondary sighting.
+                if owner_row is not None and owner_row.get("status") == "closed":
+                    counts.secondary_closed_noop += 1
+                    board_counts.secondary_closed_noop += 1
+                else:
+                    counts.secondary_overlap_noop += 1
+                    board_counts.secondary_overlap_noop += 1
+                continue
         if matched_job_id is not None:
             matched_row = by_id.get(matched_job_id)
             matched_restricted = matched_row is not None and matched_row.get("source_board") in _RESTRICTED_SOURCE_BOARDS
@@ -549,6 +595,7 @@ def ingest(
             "status": "pending_enrich",
         })
         by_org_title[key] = new_id  # visible to later postings in this same run
+        new_job_boards[new_id] = posting.source_board
         # Also visible by URL: a source board can list the exact same canonical_url
         # twice in one fetch (observed for real against 80,000 Hours — not a
         # re-post under a different URL, the literal same URL twice). Without this,
@@ -591,13 +638,42 @@ def ingest(
             "last_seen": now,
         }
 
+    # source_hints: written in their OWN upsert, never added to any payload
+    # above, so every existing write's payload shape is byte-for-byte what it
+    # was before source_hints existed (a board without hints is entirely
+    # untouched). Only for postings whose canonical_url ends this run as a
+    # jobs row owned by the posting's own board — by_url already reflects
+    # this run's final in-batch state (new insert, own-row update, reopen);
+    # a secondary no-op or a cross-board touch never qualifies. Payload is
+    # the proven NOT-NULL-safe touch shape (canonical_url/source_board/
+    # content_hash/last_seen, see _write_unchanged_last_seen's docstring)
+    # plus source_hints. Last write wins per canonical_url.
+    hint_updates: dict[str, dict] = {}
+    for posting in postings:
+        if posting.source_hints is None:
+            continue
+        canonical = normalize_job_url(posting.url)
+        row = by_url.get(canonical)
+        if row is None or row.get("source_board") != posting.source_board:
+            continue
+        hint_updates[canonical] = {
+            "canonical_url": canonical,
+            "source_board": posting.source_board,
+            "content_hash": row["content_hash"],
+            "last_seen": now,
+            "source_hints": posting.source_hints,
+        }
+    counts.hints_written = len(hint_updates)
+
     if dry_run:
         log.info(
             "DRY RUN — ingest would write: %d new job(s), %d updated (content changed), %d minor "
             "(cosmetic, no re-enrich), %d cross-board (no re-enrich), %d unchanged (last_seen touch), "
-            "%d aliased, %d reopened, %d board-upgraded",
+            "%d aliased, %d reopened, %d board-upgraded; secondary no-ops: %d overlap, %d closed; "
+            "%d source_hints",
             counts.new, counts.updated, counts.minor_update, counts.cross_board, counts.unchanged,
             counts.aliased, counts.reopened, counts.board_upgraded,
+            counts.secondary_overlap_noop, counts.secondary_closed_noop, counts.hints_written,
         )
         return counts
 
@@ -623,6 +699,19 @@ def ingest(
         _write_unchanged_last_seen(client, list(unchanged_updates.keys()), now)
     if new_aliases:
         chunked_upsert(client.table("job_aliases"), list(new_aliases.values()), on_conflict="alias_url")
+    if hint_updates:
+        # Last, and failure-isolated: every real jobs/job_aliases write above
+        # has already committed, and nothing reads source_hints yet (not wired
+        # into enrichment), so a failure here — most plausibly the
+        # jobs.source_hints migration not yet applied (PGRST204) — is logged
+        # loudly rather than aborting enrich/matching for the whole run.
+        try:
+            chunked_upsert(client.table("jobs"), list(hint_updates.values()), on_conflict="canonical_url")
+        except Exception:
+            log.exception(
+                "source_hints write failed for %d job(s) — is the jobs.source_hints migration applied? "
+                "All other ingest writes already committed.", len(hint_updates),
+            )
 
     per_board_payload = {board: c.as_dict() for board, c in per_board_counts.items()}
     insert_run_metrics(client, {
@@ -636,9 +725,10 @@ def ingest(
 
     log.info(
         "Ingest complete: %d posting(s) -> %d new, %d updated, %d minor, %d cross-board, %d unchanged, "
-        "%d aliased, %d reopened, %d board-upgraded",
+        "%d aliased, %d reopened, %d board-upgraded; secondary no-ops: %d overlap, %d closed; %d source_hints",
         counts.ingested, counts.new, counts.updated, counts.minor_update, counts.cross_board,
         counts.unchanged, counts.aliased, counts.reopened, counts.board_upgraded,
+        counts.secondary_overlap_noop, counts.secondary_closed_noop, counts.hints_written,
     )
     return counts
 

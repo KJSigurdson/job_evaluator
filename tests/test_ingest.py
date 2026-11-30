@@ -925,3 +925,220 @@ def test_ingest_open_job_unaffected_by_reopen_branch(fake_client):
 
     assert counts.reopened == 0
     assert counts.unchanged == 1
+
+
+# ---------------------------------------------------------------------------
+# Secondary boards (SourceAdapter.secondary — ea_board): a sighting of a job
+# another board owns is a complete no-op; new postings and the board's own
+# rows take the normal paths; primary boards are entirely unaffected.
+# ---------------------------------------------------------------------------
+
+_SECONDARY = frozenset({"ea_board"})
+_OLD_SEEN = "2026-01-01T00:00:00+00:00"
+
+
+def _ea_posting(**overrides) -> JobPosting:
+    defaults = dict(source_board="ea_board", source_hints={"airtable_id": "recX", "opportunity_types": ["Full-time"]})
+    defaults.update(overrides)
+    return _posting(**defaults)
+
+
+def _seed_owned(fake_client, p: JobPosting, *, board: str, status: str = "enriched", **extra) -> None:
+    fake_client.seed("jobs", [{
+        "id": "job-1", "canonical_url": normalize_job_url(p.url), "source_board": board,
+        "org": p.org, "title": p.title, "content_hash": content_hash(p.description),
+        "raw_description": p.description, "status": status, "last_seen": _OLD_SEEN,
+        "enrichment": {"summary": "x"}, "reenrich_requested_at": None, **extra,
+    }])
+
+
+def _assert_nothing_written(fake_client):
+    jobs = fake_client.table("jobs")
+    assert jobs.insert_calls == [] and jobs.upsert_calls == []
+    assert fake_client.table("job_aliases").upsert_calls == []
+    assert [c for c in fake_client.rpc_calls if c[0] == "touch_jobs_last_seen"] == []
+
+
+def test_secondary_url_overlap_with_other_board_is_a_noop(fake_client):
+    p = _ea_posting(description="EA board's own AI summary — different text entirely.")
+    _seed_owned(fake_client, _posting(), board="80000_hours")
+
+    counts = ingest([p], client=fake_client, secondary_boards=_SECONDARY)
+
+    assert counts == IngestCounts(ingested=1, secondary_overlap_noop=1)
+    _assert_nothing_written(fake_client)
+    row = fake_client.table("jobs").rows[0]
+    assert row["last_seen"] == _OLD_SEEN
+    assert row["source_board"] == "80000_hours"
+    assert row["raw_description"] == _posting().description
+
+
+def test_secondary_cannot_reopen_a_closed_row_of_another_board(fake_client):
+    p = _ea_posting()
+    _seed_owned(fake_client, p, board="probably_good", status="closed")
+
+    counts = ingest([p], client=fake_client, secondary_boards=_SECONDARY)
+
+    assert counts == IngestCounts(ingested=1, secondary_closed_noop=1)
+    _assert_nothing_written(fake_client)
+    row = fake_client.table("jobs").rows[0]
+    assert row["status"] == "closed"
+    assert row["last_seen"] == _OLD_SEEN
+
+
+def test_secondary_org_title_overlap_is_a_noop_no_alias_no_last_seen_bump(fake_client):
+    p = _ea_posting(url="https://employer.example.org/apply/head-of-data")
+    _seed_owned(fake_client, _posting(), board="80000_hours")
+
+    counts = ingest([p], client=fake_client, secondary_boards=_SECONDARY)
+
+    assert counts == IngestCounts(ingested=1, secondary_overlap_noop=1)
+    _assert_nothing_written(fake_client)
+    assert fake_client.table("job_aliases").rows == []
+    assert fake_client.table("jobs").rows[0]["last_seen"] == _OLD_SEEN
+
+
+def test_secondary_org_title_match_against_closed_other_board_row_counts_closed_noop(fake_client):
+    p = _ea_posting(url="https://employer.example.org/apply/head-of-data")
+    _seed_owned(fake_client, _posting(), board="80000_hours", status="closed")
+
+    counts = ingest([p], client=fake_client, secondary_boards=_SECONDARY)
+
+    assert counts == IngestCounts(ingested=1, secondary_closed_noop=1)
+    assert fake_client.table("jobs").rows[0]["status"] == "closed"
+
+
+def test_secondary_noop_against_a_primary_row_inserted_earlier_in_the_same_batch(fake_client):
+    primary = _posting()
+    same_url = _ea_posting()
+    same_org_title = _ea_posting(url="https://employer.example.org/apply/head-of-data")
+
+    counts = ingest([primary, same_url, same_org_title], client=fake_client, secondary_boards=_SECONDARY)
+
+    assert counts.new == 1 and counts.secondary_overlap_noop == 2
+    assert counts.aliased == 0
+    [row] = fake_client.table("jobs").rows
+    assert row["source_board"] == "80000_hours"
+    assert "source_hints" not in row
+
+
+def test_secondary_new_posting_inserted_normally_with_source_hints(fake_client):
+    p = _ea_posting(url="https://boards.greenhouse.io/org/jobs/1")
+
+    counts = ingest([p], client=fake_client, secondary_boards=_SECONDARY)
+
+    assert counts == IngestCounts(ingested=1, new=1, hints_written=1)
+    [row] = fake_client.table("jobs").rows
+    assert row["source_board"] == "ea_board"
+    assert row["status"] == "pending_enrich"
+    assert row["source_hints"] == p.source_hints
+    # The new-row insert payload itself never carries source_hints — hints go
+    # through their own separate upsert (see ingest()'s hint_updates).
+    assert all("source_hints" not in r for call in fake_client.table("jobs").insert_calls for r in call)
+
+
+def test_secondary_own_row_gets_normal_content_update(fake_client):
+    old = _ea_posting(description="Old EA summary.")
+    _seed_owned(fake_client, old, board="ea_board")
+    p = _ea_posting(description="A completely rewritten EA summary with new details.")
+
+    counts = ingest([p], client=fake_client, secondary_boards=_SECONDARY)
+
+    assert counts.updated == 1 and counts.secondary_overlap_noop == 0
+    row = fake_client.table("jobs").rows[0]
+    assert row["raw_description"] == p.description
+    assert row["source_hints"] == p.source_hints
+
+
+def test_secondary_own_closed_row_reopens_normally(fake_client):
+    p = _ea_posting()
+    _seed_owned(fake_client, p, board="ea_board", status="closed")
+
+    counts = ingest([p], client=fake_client, secondary_boards=_SECONDARY)
+
+    assert counts.reopened == 1 and counts.secondary_closed_noop == 0
+    assert fake_client.table("jobs").rows[0]["status"] == "enriched"
+
+
+def test_secondary_own_unchanged_row_bumps_last_seen(fake_client):
+    p = _ea_posting()
+    _seed_owned(fake_client, p, board="ea_board")
+
+    counts = ingest([p], client=fake_client, secondary_boards=_SECONDARY)
+
+    assert counts.unchanged == 1
+    assert fake_client.table("jobs").rows[0]["last_seen"] != _OLD_SEEN
+
+
+def test_primary_cross_board_touch_unchanged_when_secondary_boards_set(fake_client):
+    p = _posting(source_board="probably_good", description="PG's own formatting.")
+    _seed_owned(fake_client, _posting(), board="80000_hours")
+
+    counts = ingest([p], client=fake_client, secondary_boards=_SECONDARY)
+
+    assert counts == IngestCounts(ingested=1, cross_board=1)
+    assert fake_client.table("jobs").rows[0]["last_seen"] != _OLD_SEEN
+
+
+def test_primary_reopen_unchanged_when_secondary_boards_set(fake_client):
+    p = _posting(source_board="aac")
+    _seed_owned(fake_client, p, board="probably_good", status="closed")
+
+    counts = ingest([p], client=fake_client, secondary_boards=_SECONDARY)
+
+    assert counts == IngestCounts(ingested=1, reopened=1)
+    row = fake_client.table("jobs").rows[0]
+    assert row["status"] == "enriched"
+    assert row["source_board"] == "probably_good"
+
+
+def test_primary_org_title_alias_unchanged_when_secondary_boards_set(fake_client):
+    p = _posting(url="https://otherboard.example.org/repost-of-head-of-data", source_board="probably_good")
+    _seed_owned(fake_client, _posting(), board="80000_hours")
+
+    counts = ingest([p], client=fake_client, secondary_boards=_SECONDARY)
+
+    assert counts == IngestCounts(ingested=1, aliased=1)
+    assert len(fake_client.table("job_aliases").rows) == 1
+    assert fake_client.table("jobs").rows[0]["last_seen"] != _OLD_SEEN
+
+
+def test_primary_sighting_of_an_ea_board_owned_row_is_a_normal_cross_board_touch(fake_client):
+    p = _posting()  # 80000_hours
+    _seed_owned(fake_client, _ea_posting(description="EA summary."), board="ea_board")
+
+    counts = ingest([p], client=fake_client, secondary_boards=_SECONDARY)
+
+    assert counts == IngestCounts(ingested=1, cross_board=1)
+    assert fake_client.table("jobs").rows[0]["source_board"] == "ea_board"
+
+
+def test_primary_payloads_never_carry_source_hints(fake_client):
+    ingest([_posting(), _posting(url="https://a.example.org/2", title="Other")], client=fake_client,
+           secondary_boards=_SECONDARY)
+
+    jobs = fake_client.table("jobs")
+    assert all("source_hints" not in r for call in jobs.insert_calls + jobs.upsert_calls for r in call)
+
+
+def test_source_hints_write_failure_does_not_abort_ingest(fake_client, caplog):
+    p = _ea_posting(url="https://boards.greenhouse.io/org/jobs/1")
+    fake_client.table("jobs").raise_on_execute["upsert"] = RuntimeError("PGRST204 source_hints")
+
+    with caplog.at_level("ERROR"):
+        counts = ingest([p], client=fake_client, secondary_boards=_SECONDARY)
+
+    assert counts.new == 1
+    assert len(fake_client.table("jobs").rows) == 1  # the real insert committed
+    assert any("source_hints write failed" in r.getMessage() for r in caplog.records)
+
+
+def test_secondary_dry_run_counts_hints_and_noops_writes_nothing(fake_client):
+    _seed_owned(fake_client, _posting(), board="80000_hours")
+    postings = [_ea_posting(), _ea_posting(url="https://boards.greenhouse.io/org/jobs/9", title="New role")]
+
+    counts = ingest(postings, client=fake_client, dry_run=True, secondary_boards=_SECONDARY)
+
+    assert counts == IngestCounts(ingested=2, new=1, secondary_overlap_noop=1, hints_written=1)
+    _assert_nothing_written(fake_client)
+
