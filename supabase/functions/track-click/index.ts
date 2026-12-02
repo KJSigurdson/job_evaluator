@@ -55,27 +55,34 @@ function constantTimeEquals(a: string, b: string): boolean {
   return timingSafeEqual(bufA, bufB);
 }
 
-// Tag the outbound redirect so digest clicks show up as campaign traffic
-// (utm_source=digest, utm_medium=email) instead of "direct" in the
-// destination's analytics. The UTM pair is appended to the query string as
-// raw text — existing params are preserved byte-for-byte (deliberately NOT
-// via URLSearchParams.set(), which re-serializes the whole query and can
-// rewrite encodings like %20 -> + that some ATS links depend on) — and any
-// #fragment stays at the end. A canonical_url that doesn't parse as an
-// absolute URL is returned unchanged rather than blocking the redirect.
-const DIGEST_UTM = "utm_source=digest&utm_medium=email";
+// Tag the outbound redirect so clicks show up in the employer's analytics as
+// referral traffic from True North (utm_source=truenorthjobsearch,
+// utm_medium=referral) instead of "direct". The UTM pair is appended to the
+// query string as raw text — existing params are preserved byte-for-byte
+// (deliberately NOT via URLSearchParams.set(), which re-serializes the whole
+// query and can rewrite encodings like %20 -> + that some ATS links depend
+// on) — and any #fragment stays at the end. If the posting URL already
+// carries ANY utm_* param, nothing is appended: the employer's own tagging
+// wins, and mixing their utm_source with our utm_medium would garble it.
+// A canonical_url that doesn't parse as an absolute URL is returned
+// unchanged rather than blocking the redirect.
+const REFERRAL_UTM = "utm_source=truenorthjobsearch&utm_medium=referral";
 
-function withDigestUtm(target: string): string {
+export function withReferralUtm(target: string): string {
+  let parsed: URL;
   try {
-    new URL(target); // validity check only
+    parsed = new URL(target);
   } catch {
     return target;
+  }
+  for (const key of parsed.searchParams.keys()) {
+    if (key.toLowerCase().startsWith("utm_")) return target;
   }
   const hashIndex = target.indexOf("#");
   const base = hashIndex === -1 ? target : target.slice(0, hashIndex);
   const fragment = hashIndex === -1 ? "" : target.slice(hashIndex);
   const sep = !base.includes("?") ? "?" : (base.endsWith("?") || base.endsWith("&")) ? "" : "&";
-  return `${base}${sep}${DIGEST_UTM}${fragment}`;
+  return `${base}${sep}${REFERRAL_UTM}${fragment}`;
 }
 
 function redirect(url: string): Response {
@@ -160,5 +167,5 @@ Deno.serve(async (req: Request) => {
     console.error(`track-click: event logging threw for match_id=${matchId}`);
   }
 
-  return redirect(withDigestUtm(job.canonical_url));
+  return redirect(withReferralUtm(job.canonical_url));
 });
