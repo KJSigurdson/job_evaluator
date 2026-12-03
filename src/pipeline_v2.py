@@ -54,9 +54,10 @@ No --only-user-id (scheduled/cron mode) — the full pipeline:
     calls (~$0.03), never a full scrape+enrich+embed pass (~$2+).
 
 A user with an empty profile (src.profile_embed.build_embedding_text returning
-"" — the same "incomplete profile" signal already used for embedding) or no
-profile_embedding at all is skipped with a logged reason — never crashes the
-run. There are archived and empty profiles in `profiles` in production.
+"" — the same "incomplete profile" signal already used for embedding), no CV
+(no work experience from any source and no skills — user_store._has_cv;
+reason "no_cv", still embedded, just not matched) or no profile_embedding at
+all is skipped with a logged reason — never crashes the run. There are archived and empty profiles in `profiles` in production.
 
 dry_run scope: ingest.ingest()/enrich_jobs.enrich_jobs() both already support
 compute-without-writing. src.match_v2/src.tier1_rerank/src.tier2_enrich do
@@ -487,8 +488,9 @@ def _prepare_tier1_request(
 
     Returns {"user_id", "skipped": str|None, "gate_survivor_count": int,
     "profile_content_hash": str|None, "job_cards": list[dict]}. "skipped" is
-    "empty_profile" or "no_profile_embedding" for a user with an incomplete
-    profile — job_cards is empty in that case, nothing else is computed.
+    "empty_profile", "no_cv" (no work experience and no skills — see
+    user_store._has_cv) or "no_profile_embedding" — job_cards is empty in
+    that case, nothing else is computed.
 
     gate_rejections_out, if given, is mutated in place: this user's per-rule
     gate rejection counts are recorded under user.user_id, for run()'s
@@ -500,6 +502,17 @@ def _prepare_tier1_request(
     if not text:
         log.warning("User %s: empty profile — skipping matching", user.user_id)
         return {"user_id": user.user_id, "skipped": "empty_profile", "gate_survivor_count": 0,
+                "profile_content_hash": None, "job_cards": []}
+
+    if not user.has_cv:
+        # Eligibility, not completeness: no work experience from any source and
+        # no skills (see user_store._has_cv). Such a user may still be embedded
+        # (causes/goals alone), but isn't matched — a causes-only embedding
+        # gives weak first matches, and the frontend tells them they aren't
+        # matching yet. Same handling as no_profile_embedding: logged, no gate,
+        # no Tier 1/2, no matches_v2 writes.
+        log.warning("User %s: no CV (no work experience or skills) — skipping matching", user.user_id)
+        return {"user_id": user.user_id, "skipped": "no_cv", "gate_survivor_count": 0,
                 "profile_content_hash": None, "job_cards": []}
 
     profile_rows = (

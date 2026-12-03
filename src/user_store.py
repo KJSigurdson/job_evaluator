@@ -1,7 +1,8 @@
 """Fetch users from Supabase and build the profile/rubric dicts gate.py, scoring.py,
 and enrich.py expect (they take plain dicts — previously loaded from profile.yaml /
 rubric.yaml, now built from `profiles` + `scoring_weights` rows, enriched with
-structured `experiences` / `experience_achievements` rows where available).
+structured CV rows where available: onboarding's `user_experience` /
+`user_education`, and the legacy `experiences` / `experience_achievements`).
 
 A user is only processed if they have BOTH a `profiles` row and a `scoring_weights`
 row — scoring is impossible without weights, so a profile with no weights row is
@@ -136,7 +137,7 @@ def fetch_users(
     """Fetch every user with a profile row and matching scoring_weights row.
 
     only_user_id — scope every query (profiles, scoring_weights, experiences,
-    experience_achievements) to a single user, for a one-off single-user run. When
+    experience_achievements, user_experience, user_education) to a single user, for a one-off single-user run. When
     set, that user is fetched regardless of archived_at — an explicit request
     overrides archived status, the same way only_user_id already overrides every
     other cron default.
@@ -168,6 +169,8 @@ def fetch_users(
 
     processed_ids = [prow["user_id"] for prow in profile_rows if prow["user_id"] in weights_by_user]
     experiences_by_user, achievements_by_experience = _fetch_experiences(client, processed_ids, only_user_id)
+    work_by_user = _fetch_rows_by_user(client, "user_experience", processed_ids, only_user_id)
+    education_by_user = _fetch_rows_by_user(client, "user_education", processed_ids, only_user_id)
 
     users: list[UserContext] = []
     excluded: list[ExcludedUser] = []
@@ -182,11 +185,14 @@ def fetch_users(
                 prow, wrow,
                 experiences_by_user.get(uid, []),
                 achievements_by_experience,
+                user_experience=work_by_user.get(uid, []),
+                user_education=education_by_user.get(uid, []),
             )
         except GateConfigError as exc:
             excluded.append(ExcludedUser(user_id=exc.user_id, field=exc.field, reason=exc.reason))
             continue
-        users.append(UserContext(user_id=uid, profile=profile, rubric=_build_rubric(wrow)))
+        has_cv = _has_cv(prow, experiences_by_user.get(uid, []), work_by_user.get(uid, []), profile)
+        users.append(UserContext(user_id=uid, profile=profile, rubric=_build_rubric(wrow), has_cv=has_cv))
 
     log.info("Loaded %d user(s) with profile + weights", len(users))
     if excluded:
@@ -232,11 +238,55 @@ def _fetch_experiences(
     return experiences_by_user, achievements_by_experience
 
 
+def _fetch_rows_by_user(
+    client, table: str, user_ids: list[str], only_user_id: str | None = None,
+) -> dict[str, list[dict]]:
+    """Bulk-fetch one per-user table (`user_experience` / `user_education` —
+    onboarding's structured CV rows) grouped by user_id. Same scoping as
+    _fetch_experiences: .eq for a single-user run, chunked fetch_all_in otherwise."""
+    if not user_ids:
+        return {}
+    if only_user_id is not None:
+        rows = client.table(table).select("*").eq("user_id", only_user_id).execute().data or []
+    else:
+        rows = fetch_all_in(client.table(table), "user_id", user_ids)
+    by_user: dict[str, list[dict]] = {}
+    for row in rows:
+        by_user.setdefault(row["user_id"], []).append(row)
+    return by_user
+
+
+def _has_cv(prow: dict, experiences: list[dict], user_experience: list[dict], profile: dict) -> bool:
+    """Matching eligibility: work experience from ANY source (user_experience
+    rows, legacy `experiences` work rows, non-empty free-text profiles.experience)
+    OR non-empty resolved skills. Causes/education/goals alone don't qualify —
+    a causes-only embedding produces weak first matches, and the frontend tells
+    no-CV users they aren't matching yet. Embedding is unaffected; only
+    pipeline_v2's matching step skips (reason "no_cv")."""
+    if user_experience:
+        return True
+    if any(row.get("kind") == "work" for row in experiences):
+        return True
+    return _non_empty(prow.get("experience")) or _non_empty(profile.get("skills"))
+
+
+def _non_empty(value) -> bool:
+    """Whitespace-only strings and empty/blank lists count as empty."""
+    if isinstance(value, str):
+        return bool(value.strip())
+    if isinstance(value, (list, tuple)):
+        return any(_non_empty(v) for v in value)
+    return bool(value)
+
+
 def _build_profile(
     prow: dict,
     wrow: dict,
     experiences: list[dict] = (),
     achievements_by_experience: dict[str, list[dict]] | None = None,
+    *,
+    user_experience: list[dict] = (),
+    user_education: list[dict] = (),
 ) -> dict:
     """Map `profiles` + `scoring_weights` (+ `experiences`/`experience_achievements`)
     rows onto the shape gate.py / scoring.py / enrich.py expect.
@@ -258,11 +308,18 @@ def _build_profile(
     before being handed to gate.py, which calls .get() on them and would otherwise
     crash on a raw string.
 
-    "experience_inventory" and "skills" prefer structured `experiences` rows when any
-    exist for the relevant kind-group; otherwise they fall back to the free-text
-    profiles.experience / profiles.skills columns. The fallback is per-field: a user
-    with structured work/education rows but no structured skill rows gets structured
-    experience text + free-text skills, and vice versa.
+    "experience_inventory" is assembled PER SECTION (see _render_experience_text):
+    Work = user_experience rows, else legacy `experiences` work rows (with
+    achievements); Education = user_education rows, else `experiences` education
+    rows; Extracurricular and Publications = always `experiences` (onboarding's
+    tables have no equivalent). Only if every section is empty does it fall back
+    to free-text profiles.experience. "skills" prefers `experiences` skill-kind
+    rows, else free-text profiles.skills (onboarding writes the latter).
+
+    "cause_priorities" (key name kept, so embedding/prompt consumers are
+    unchanged) is onboarding's profiles.cause_areas slugs rendered as labels,
+    with "other" replaced by "Other: {cause_areas_other}" — falling back to the
+    legacy free-text profiles.cause_priorities when both are empty.
 
     "email_on_match" is the opt-in flag pipeline.py checks before sending a match-
     digest email (src/notify.py) — normalised to a strict bool so a missing/null
@@ -282,14 +339,17 @@ def _build_profile(
     consumed structurally).
     """
     achievements_by_experience = achievements_by_experience or {}
-    experience_text = _render_experience_text(experiences, achievements_by_experience)
+    experience_text = _render_experience_text(
+        experiences, achievements_by_experience,
+        user_experience=user_experience, user_education=user_education,
+    )
     skills_text = _render_skills_text(experiences)
 
     return {
         "location": prow.get("location"),
         "seniority_level": prow.get("seniority_level"),
         "comp_needs": prow.get("comp_needs"),
-        "cause_priorities": prow.get("cause_priorities"),
+        "cause_priorities": _render_causes(prow),
         "values_notes": prow.get("values_notes"),
         "career_goals": prow.get("career_goals"),
         "email_on_match": bool(prow.get("email_on_match")),
@@ -323,35 +383,132 @@ def _format_publication_entry(row: dict) -> str:
     return f"{header} ({date})"
 
 
-def _render_experience_text(experiences: list[dict], achievements_by_experience: dict[str, list[dict]]) -> str | None:
-    """Render `work`/`education`/`extracurricular`/`publication` experiences rows into
-    readable text, grouped under fixed headers in a fixed order, entries ordered by
-    sort_order. Returns None if the user has no rows of these kinds (triggers the
-    free-text fallback).
+def _sort_key(row: dict):
+    return row.get("sort_order") or 0
+
+
+def _date_range(start, end) -> str:
+    """" (start–end)" for onboarding's text date columns; "" when both are
+    missing (never "(None–Present)"). A null end with a known start = current."""
+    if not start and not end:
+        return ""
+    return f" ({start or '?'}–{end or 'Present'})"
+
+
+def _render_legacy_section(
+    kind: str, rows: list[dict], achievements_by_experience: dict[str, list[dict]],
+) -> str | None:
+    """One `experiences` kind-group as a section (header + entries by sort_order,
+    achievements and notes indented underneath). None if no rows."""
+    entries = sorted(rows, key=_sort_key)
+    if not entries:
+        return None
+    lines = [f"{_EXPERIENCE_HEADERS[kind]}:"]
+    for entry in entries:
+        entry_line = _format_publication_entry(entry) if kind == "publication" else _format_experience_entry(entry)
+        lines.append(f"- {entry_line}")
+        for achievement in achievements_by_experience.get(entry["id"], []):
+            lines.append(f"  * {achievement['description']}")
+        if entry.get("notes"):
+            lines.append(f"  {entry['notes']}")
+    return "\n".join(lines)
+
+
+def _render_user_experience_section(rows: list[dict]) -> str | None:
+    """`user_experience` rows (onboarding) as the Work section — same entry
+    shape as the legacy work rows, with `description` in place of achievements."""
+    entries = sorted(rows, key=_sort_key)
+    if not entries:
+        return None
+    lines = [f"{_EXPERIENCE_HEADERS['work']}:"]
+    for entry in entries:
+        title = (entry.get("title") or "").strip()
+        org = (entry.get("organization") or "").strip()
+        header = f"{title} — {org}" if title and org else (title or org)
+        lines.append(f"- {header}{_date_range(entry.get('start_date'), entry.get('end_date'))}")
+        description = (entry.get("description") or "").strip()
+        if description:
+            lines.append(f"  {description}")
+    return "\n".join(lines)
+
+
+def _render_user_education_section(rows: list[dict]) -> str | None:
+    """`user_education` rows (onboarding) as the Education section:
+    "- {degree}, {field} — {institution} ({start_year}–{end_year})"."""
+    entries = sorted(rows, key=_sort_key)
+    if not entries:
+        return None
+    lines = [f"{_EXPERIENCE_HEADERS['education']}:"]
+    for entry in entries:
+        qualification = ", ".join(
+            part.strip() for part in (entry.get("degree"), entry.get("field")) if part and part.strip()
+        )
+        institution = (entry.get("institution") or "").strip()
+        header = f"{qualification} — {institution}" if qualification and institution else (qualification or institution)
+        lines.append(f"- {header}{_date_range(entry.get('start_year'), entry.get('end_year'))}")
+    return "\n".join(lines)
+
+
+def _render_experience_text(
+    experiences: list[dict],
+    achievements_by_experience: dict[str, list[dict]],
+    *,
+    user_experience: list[dict] = (),
+    user_education: list[dict] = (),
+) -> str | None:
+    """experience_inventory, assembled per section in fixed order:
+      Work            — user_experience rows, else `experiences` work rows
+      Education       — user_education rows, else `experiences` education rows
+      Extracurricular — `experiences` only (no onboarding equivalent)
+      Publications    — `experiences` only (no onboarding equivalent)
+    Precedence is per section, not per user: a user with onboarding work rows
+    still keeps their legacy publications. Returns None if every section is
+    empty (triggers the free-text profiles.experience fallback).
     """
     by_kind: dict[str, list[dict]] = {}
     for row in experiences:
         if row["kind"] in _WORK_KINDS:
             by_kind.setdefault(row["kind"], []).append(row)
-    if not by_kind:
-        return None
 
-    sections: list[str] = []
-    for kind in _WORK_KINDS:
-        entries = sorted(by_kind.get(kind, []), key=lambda r: r.get("sort_order", 0))
-        if not entries:
-            continue
-        lines = [f"{_EXPERIENCE_HEADERS[kind]}:"]
-        for entry in entries:
-            entry_line = _format_publication_entry(entry) if kind == "publication" else _format_experience_entry(entry)
-            lines.append(f"- {entry_line}")
-            for achievement in achievements_by_experience.get(entry["id"], []):
-                lines.append(f"  * {achievement['description']}")
-            if entry.get("notes"):
-                lines.append(f"  {entry['notes']}")
-        sections.append("\n".join(lines))
+    sections = [
+        _render_user_experience_section(user_experience)
+        or _render_legacy_section("work", by_kind.get("work", []), achievements_by_experience),
+        _render_user_education_section(user_education)
+        or _render_legacy_section("education", by_kind.get("education", []), achievements_by_experience),
+        _render_legacy_section("extracurricular", by_kind.get("extracurricular", []), achievements_by_experience),
+        _render_legacy_section("publication", by_kind.get("publication", []), achievements_by_experience),
+    ]
+    sections = [s for s in sections if s]
+    return "\n\n".join(sections) if sections else None
 
-    return "\n\n".join(sections)
+
+# profiles.cause_areas slugs (onboarding) -> labels for the embedding/prompts.
+# An unknown slug still renders (underscores -> spaces, capitalised) rather
+# than being dropped, so a new frontend option never silently disappears.
+_CAUSE_AREA_LABELS = {
+    "global_health": "Global health",
+    "ai_safety": "AI safety",
+    "animal_welfare": "Animal welfare",
+    "biosecurity": "Biosecurity",
+}
+
+
+def _render_causes(prow: dict) -> str | None:
+    """profiles.cause_areas (+ cause_areas_other) as one line, e.g.
+    "Global health, AI safety, Other: climate adaptation"; the "other" slug is
+    replaced by the free-text answer (dropped if that's empty). Falls back to
+    the legacy free-text profiles.cause_priorities when both are empty."""
+    labels = [
+        _CAUSE_AREA_LABELS.get(slug, slug.replace("_", " ").strip().capitalize())
+        for slug in (prow.get("cause_areas") or [])
+        if slug and slug != "other"
+    ]
+    other = (prow.get("cause_areas_other") or "").strip()
+    if other:
+        labels.append(f"Other: {other}")
+    if labels:
+        return ", ".join(labels)
+    return prow.get("cause_priorities")
 
 
 def _render_skills_text(experiences: list[dict]) -> str | None:

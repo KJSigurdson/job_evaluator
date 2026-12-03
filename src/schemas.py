@@ -114,6 +114,12 @@ class UserContext(BaseModel):
     user_id: str
     profile: dict  # shape gate.py / scoring.py / enrich.py expect (see user_store.py)
     rubric: dict   # shape scoring.py expects: {threshold, near_miss_min, dimensions}
+    # Matching eligibility (user_store._has_cv): work experience from any source
+    # OR non-empty skills. Kept OUT of `profile` so it never reaches the Tier 1/
+    # Tier 2 prompt YAML. pipeline_v2 skips matching with reason "no_cv" when False.
+    # Required (no default) on purpose: a construction path that forgets it must
+    # fail loudly, not silently match a user who has no CV.
+    has_cv: bool
 
 
 class ExcludedUser(BaseModel):

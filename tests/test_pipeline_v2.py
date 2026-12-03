@@ -101,12 +101,12 @@ def _seed_active_user(fake_client, *, profile_embedding=None, consent_granted=Tr
         }])
 
 
-def _user_context(profile: dict, rubric: dict | None = None):
+def _user_context(profile: dict, rubric: dict | None = None, *, has_cv: bool = True):
     from src.schemas import UserContext
     # threshold: 0.65 mirrors _weights_row()'s old-style default — 0.65*100==65,
     # so score=40/score=80 fixtures elsewhere mean what their comments say
     # without every one needing its own rubric override.
-    return UserContext(user_id="u1", profile=profile, rubric=rubric or {"threshold": 0.65})
+    return UserContext(user_id="u1", profile=profile, rubric=rubric or {"threshold": 0.65}, has_cv=has_cv)
 
 
 def _prep(user_id="u1", *, skipped=None, gate_survivor_count=1, profile_content_hash=None, job_cards=None) -> dict:
