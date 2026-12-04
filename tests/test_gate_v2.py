@@ -283,3 +283,91 @@ def test_opportunity_types_rejection_reason_mentions_users_list_not_default(prof
     result = check(_passable_job(posting_type="volunteer"), narrow_profile)
     assert "opportunity_types" in result.reason
     assert "excluded by default" not in result.reason
+
+
+# ---------------------------------------------------------------------------
+# Remote region_restricted — region groups resolved to country codes
+# (src/regions.py), 2026-12-04 fix: "EU"/"Europe"/"EMEA"/"GB" never matched a
+# user who named their country.
+# ---------------------------------------------------------------------------
+
+import pytest  # noqa: E402
+
+_SWEDEN_USER = {
+    "location": "Sundsvall, Sweden",
+    "hard_constraints": {
+        "location": {"accept_fully_remote": True, "accept_hybrid_in": ["Sweden"], "accept_onsite_in": ["Sundsvall"]},
+        "seniority": {"accept_levels": []},
+    },
+}
+
+
+def _user(location: str, hybrid=(), onsite=()) -> dict:
+    return {
+        "location": location,
+        "hard_constraints": {
+            "location": {"accept_fully_remote": True, "accept_hybrid_in": list(hybrid), "accept_onsite_in": list(onsite)},
+            "seniority": {"accept_levels": []},
+        },
+    }
+
+
+def _remote_restricted(regions: list[str]) -> dict:
+    return _job(location_field="Remote", mode="remote", remote_scope="region_restricted", eligible_regions=regions)
+
+
+@pytest.mark.parametrize("regions", [
+    ["EU"], ["EEA"], ["Europe"], ["EMEA"], ["Nordics"], ["SE"], ["UK", "US", "EU"], ["eu"], ["Western Europe"],
+])
+def test_sweden_user_passes_european_region_groups(regions):
+    assert check(_remote_restricted(regions), _SWEDEN_USER).location_pass
+
+
+@pytest.mark.parametrize("regions", [["US"], ["UK"], ["IN"], ["Africa"], ["LA"], ["GB"], ["DACH"]])
+def test_sweden_user_fails_non_covering_regions(regions):
+    assert not check(_remote_restricted(regions), _SWEDEN_USER).location_pass
+
+
+def test_sweden_user_production_victims_now_pass():
+    """The four real 2026-12-04 rejections for the Sundsvall tester."""
+    for regions in (["UK", "US", "EU"], ["EU", "IN", "LA"], ["EU"]):
+        assert check(_remote_restricted(regions), _SWEDEN_USER).location_pass
+
+
+@pytest.mark.parametrize("regions,expected", [
+    (["GB"], True), (["UK"], True), (["Europe"], True), (["EU"], False), (["EEA"], False),
+])
+def test_uk_user(regions, expected):
+    assert check(_remote_restricted(regions), _user("London, UK")).location_pass is expected
+
+
+@pytest.mark.parametrize("regions,expected", [(["DACH"], True), (["EU"], True), (["US"], False)])
+def test_germany_user(regions, expected):
+    assert check(_remote_restricted(regions), _user("Berlin, Germany")).location_pass is expected
+
+
+@pytest.mark.parametrize("regions,expected", [(["North America"], True), (["US"], True), (["EU"], False)])
+def test_us_user(regions, expected):
+    assert check(_remote_restricted(regions), _user("Boston, USA")).location_pass is expected
+
+
+def test_unknown_region_falls_back_to_raw_word_match():
+    """'Global South' resolves to no codes -> old raw word-boundary match."""
+    assert check(_remote_restricted(["Global South"]), _user("Somewhere in the Global South")).location_pass
+    assert not check(_remote_restricted(["Global South"]), _SWEDEN_USER).location_pass
+    assert check(_remote_restricted(["Atlantis"]), _user("Atlantis")).location_pass
+
+
+def test_city_only_user_does_not_match_country_restriction():
+    assert not check(_remote_restricted(["SE"]), _user("Sundsvall", onsite=["Sundsvall"])).location_pass
+
+
+@pytest.mark.parametrize("location", ["San Francisco, CA", "Cambridge, MA", "Washington, DC", "Atlanta, GA"])
+def test_us_city_state_user_passes_us_restriction(location):
+    assert check(_remote_restricted(["US"]), _user(location)).location_pass
+
+
+def test_us_city_state_user_no_longer_matches_canada_only_or_morocco():
+    """The old raw-code false positives (\\bca\\b, \\bma\\b) are gone."""
+    assert not check(_remote_restricted(["CA"]), _user("San Francisco, CA")).location_pass
+    assert not check(_remote_restricted(["MA"]), _user("Cambridge, MA")).location_pass

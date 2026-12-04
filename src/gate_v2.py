@@ -25,6 +25,7 @@ import re
 from dataclasses import dataclass
 
 from src.gate import _matches_region  # reuse verbatim, don't refork
+from src.regions import codes_for_region, codes_for_user_token
 
 # GLOBAL FALLBACK posting_type rule (named _DEFAULT_EXCLUDED_POSTING_TYPES,
 # not _EXCLUDED_POSTING_TYPES, since 2026-11-04 — see _check_posting_type)
@@ -61,22 +62,6 @@ class GateV2Result:
     posting_type_pass: bool
     reason: str | None = None
     rejection_reason: str | None = None
-
-# Coarse ISO-code/region-group -> common name aliases, used only to bridge v2's
-# eligible_regions vocabulary ("US", "EU") against a user's free-text region
-# tokens (accept_hybrid_in/accept_onsite_in: "Sweden", "Sundsvall") and
-# profile["location"]. Deliberately small and imprecise — good enough for a
-# shadow-mode comparison tool, not a substitute for real geo resolution.
-_REGION_ALIASES: dict[str, tuple[str, ...]] = {
-    "US": ("us", "usa", "united states", "america"),
-    "UK": ("uk", "united kingdom", "britain", "england"),
-    "EU": ("eu", "europe", "european union"),
-    "CA": ("ca", "canada"),
-    "SE": ("se", "sweden"),
-    "DE": ("de", "germany"),
-    "EMEA": ("emea", "europe", "middle east", "africa"),
-}
-
 
 def check(job: dict, profile: dict) -> GateV2Result:
     """job: a `jobs` row dict with at least location_field and enrichment (the
@@ -165,9 +150,20 @@ def _check_location_v2(location_field: str | None, work_arrangement: dict, const
 
 
 def _region_overlap(eligible_regions: list[str], constraints: dict, profile: dict) -> bool:
-    """Best-effort match between v2's ISO/region-group codes and the user's
-    free-text region tokens (accept_hybrid_in/accept_onsite_in) plus
-    profile["location"]. See this module's docstring for the known limits."""
+    """Does a remote, region-restricted job's eligible_regions cover the user?
+
+    Both sides are resolved to ISO country codes via src.regions and
+    intersected: the user's free-text tokens (accept_hybrid_in +
+    accept_onsite_in + profile["location"]) -> codes_for_user_token
+    ("Sundsvall, Sweden" -> {SE}); each job region -> codes_for_region
+    ("EU" -> 27 members, "UK"/"GB" -> {GB}). Before 2026-12-04 this was a
+    small alias table, so "EU"/"EMEA"/"Europe"/"GB" never matched a user who
+    named their country rather than literally typing "Europe".
+
+    A job region that resolves to NOTHING (e.g. "Global South") keeps the
+    old behaviour: a word-boundary match of the raw region string against
+    the user's tokens.
+    """
     user_tokens = [
         t.lower() for t in (constraints.get("accept_hybrid_in", []) + constraints.get("accept_onsite_in", []))
         if t
@@ -175,12 +171,17 @@ def _region_overlap(eligible_regions: list[str], constraints: dict, profile: dic
     if profile.get("location"):
         user_tokens.append(profile["location"].lower())
 
+    user_codes: frozenset[str] = frozenset().union(*(codes_for_user_token(t) for t in user_tokens))
+
     for region in eligible_regions:
-        code = region.upper()
-        aliases = _REGION_ALIASES.get(code, (region.lower(),))
-        for alias in aliases:
-            if any(re.search(rf"\b{re.escape(alias)}\b", token) for token in user_tokens):
+        if not region:
+            continue
+        job_codes = codes_for_region(region)
+        if job_codes:
+            if job_codes & user_codes:
                 return True
+        elif any(re.search(rf"\b{re.escape(region.lower())}\b", token) for token in user_tokens):
+            return True
     return False
 
 
