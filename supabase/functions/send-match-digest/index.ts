@@ -23,6 +23,11 @@ interface DigestMatch {
   rate_down_url?: string | null;
 }
 
+// "See all" link shown when the digest was capped (total_new > matches sent).
+// Same UTM convention as the footer link. /matches confirmed live 2026-12-04.
+export const MATCHES_PAGE_URL =
+  "https://truenorthjobsearch.org/matches?utm_source=digest&utm_medium=email&utm_campaign=match_digest&utm_content=see_all_matches";
+
 // Resend send tags — read back by resend-webhook (data.tags.category etc.)
 // to attribute delivery/open/click events to this digest. Resend allows only
 // ASCII letters, digits, _ and - in tag names and values (max 256 chars).
@@ -65,7 +70,7 @@ Deno.serve(async (req) => {
   }
 
   // 2. Parse body.
-  let body: { user_id?: string; matches?: DigestMatch[] };
+  let body: { user_id?: string; matches?: DigestMatch[]; total_new?: number };
   try {
     body = await req.json();
   } catch {
@@ -104,10 +109,11 @@ Deno.serve(async (req) => {
 
   // 5. Render + send. Sort by fit_score desc so the strongest match leads.
   const sorted = [...matches].sort((a, b) => (b.fit_score ?? 0) - (a.fit_score ?? 0));
-  const subject = sorted.length === 1
-    ? `1 new role matched your profile`
-    : `${sorted.length} new roles matched your profile`;
-  const html = renderHtml(sorted, profile.display_name ?? null);
+  // total_new: sendable matches queued before the pipeline's top-N cap.
+  // Optional — absent/invalid means "no cap note", unchanged subject.
+  const totalNew = Number.isInteger(body.total_new) ? body.total_new as number : null;
+  const subject = buildSubject(sorted.length, totalNew);
+  const html = renderHtml(sorted, profile.display_name ?? null, totalNew);
 
   // Experiment arm for the send tags only — never changes what is rendered.
   // No row (admins, pre-experiment users) -> 'none'. A failed lookup also
@@ -155,7 +161,22 @@ export function renderRateLinks(m: DigestMatch): string {
         </div>`;
 }
 
-export function renderHtml(matches: DigestMatch[], name: string | null): string {
+// Capped digest (total_new > sent): the subject counts every new match, not
+// just the top N emailed. Otherwise unchanged, incl. the 1-match singular.
+export function buildSubject(sent: number, totalNew: number | null): string {
+  if (totalNew != null && Number.isInteger(totalNew) && totalNew > sent) {
+    return `${totalNew} new roles matched your profile`;
+  }
+  return sent === 1 ? `1 new role matched your profile` : `${sent} new roles matched your profile`;
+}
+
+export function renderCapNote(sent: number, totalNew: number | null): string {
+  if (totalNew == null || totalNew <= sent) return "";
+  return `<p style="font-size:14px;color:#444;margin:0 0 8px;">Your top ${sent} of ${totalNew} new matches. ` +
+    `<a href="${esc(MATCHES_PAGE_URL)}" style="color:#1a5fb4;text-decoration:none;font-weight:600;">See all in True North →</a></p>`;
+}
+
+export function renderHtml(matches: DigestMatch[], name: string | null, totalNew: number | null = null): string {
   const greeting = name ? `Hi ${esc(name)},` : "Hi,";
   const rows = matches.map((m) => {
     const pct = m.fit_score != null ? `${Math.round(m.fit_score * 100)}% fit` : "";
@@ -177,10 +198,11 @@ export function renderHtml(matches: DigestMatch[], name: string | null): string 
   <div style="font-family:-apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif;max-width:560px;margin:0 auto;padding:24px;color:#222;">
     <p style="font-size:15px;">${greeting}</p>
     <p style="font-size:15px;">Here ${matches.length === 1 ? "is a new role" : "are new roles"} True North matched to your profile:</p>
+    ${renderCapNote(matches.length, totalNew)}
     <table style="width:100%;border-collapse:collapse;">${rows}</table>
     <p style="font-size:12px;color:#999;margin-top:24px;">
       You're getting this because you signed up for True North match emails.
-      <a href="https://truenorthjobsearch.org/profile?utm_source=digest&utm_medium=email&utm_campaign=match_digest&utm_content=profile_unsubscribe">Turn them off any time on your Profile page</a>.
+      <a href="https://truenorthjobsearch.org/profile?utm_source=digest&utm_medium=email&utm_campaign=match_digest&utm_content=profile_unsubscribe">Manage match emails</a>.
     </p>
   </div>`;
 }

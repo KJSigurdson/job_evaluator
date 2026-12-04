@@ -100,7 +100,7 @@ from src.match_v2 import fetch_matched_job_ids, gate_survivors_with_rejections, 
 from src.notify import send_match_digest
 from src.profile_embed import backfill_profile_embeddings, build_embedding_text
 from src.quota_store import set_status
-from src.supabase_client import fetch_all, fetch_all_in, get_client, insert_run_metrics
+from src.supabase_client import _chunk_values, fetch_all, fetch_all_in, get_client, insert_run_metrics
 from src.tier1_rerank import TIER1_MAX_PER_USER, fetch_valid_verdict_job_ids, rerank_tier1_batch
 from src.tier2_enrich import fetch_candidates as fetch_tier2_candidates
 from src.tier2_enrich import tier2_enrich as run_tier2_enrich
@@ -384,7 +384,11 @@ def _build_digest_payload(
     return payload
 
 
-_DIGEST_BATCH_CAP = 20
+# Max matches per digest email. The whole notified_at-IS-NULL backlog is
+# ranked by score and only the top _DIGEST_BATCH_CAP are emailed; the rest
+# are stamped notified_skip_reason='digest_cap' after a confirmed send (they
+# stay in matches_v2 and in the app). See _send_queued_digest.
+_DIGEST_BATCH_CAP = 10
 
 
 def _fetch_experiment_arms(client, user_ids: list[str], experiment: str) -> dict[str, str]:
@@ -402,9 +406,17 @@ def _fetch_experiment_arms(client, user_ids: list[str], experiment: str) -> dict
     return {row["user_id"]: row["arm"] for row in rows}
 
 
+def _stamp_matches(client, match_ids: list[str], values: dict) -> None:
+    """UPDATE matches_v2 SET <values> WHERE id IN (...), chunked — the id
+    list here can grow with a user's backlog, and an unbounded .in_() is an
+    unbounded URL (see CLAUDE.md's .in_() chunking rule)."""
+    for chunk in _chunk_values(match_ids):
+        client.table("matches_v2").update(values).in_("id", chunk).execute()
+
+
 def _send_queued_digest(client, user, *, arm: str = _FULL_ARM) -> bool:
-    """Send (at most) this user's _DIGEST_BATCH_CAP oldest never-delivered
-    matches_v2 rows — NOT just whatever Tier 2 wrote THIS run. Deliberately
+    """Email this user's top _DIGEST_BATCH_CAP never-delivered matches_v2
+    rows by score — NOT just whatever Tier 2 wrote THIS run. Deliberately
     decoupled from this run's own candidates: a match that failed to send,
     or never even attempted (e.g. MATCH_DIGEST_URL unset in the calling
     process's environment — confirmed for real, 2026-11-03), must resurface
@@ -413,33 +425,37 @@ def _send_queued_digest(client, user, *, arm: str = _FULL_ARM) -> bool:
     job can never reach Tier 1/2 again — so matches_v2.notified_at IS NULL
     is the only durable record that a match still needs delivering.
 
-    On a confirmed 2xx only, stamps notified_at = now() for EXACTLY the row
-    ids included in the payload actually sent. A failed send (or nothing
-    queued, or email_on_match off) leaves notified_at untouched, so the
-    same rows are picked up again next run.
-
-    A queued row whose job has closed, or whose job can no longer be found
-    at all, is excluded from the payload AND stamped notified_at = now()
-    (with notified_skip_reason recording why) unconditionally — regardless
-    of whether the rest of this batch's send succeeds. Without this, a
-    dead-job row never leaves the notified_at-IS-NULL queue (it's always
-    among the oldest, so it would re-occupy a _DIGEST_BATCH_CAP slot every
-    run forever, permanently starving genuinely sendable matches behind
-    it) — confirmed worth guarding against 2026-11-03, before any real
-    instance of it has actually happened.
+    1. Reads the user's WHOLE notified_at-IS-NULL backlog (paginated).
+    2. A queued row whose job has closed, or can no longer be found at all,
+       is excluded AND stamped notified_at = now() with notified_skip_reason
+       'job_closed'/'job_missing' unconditionally — regardless of whether
+       the send below succeeds. Otherwise a dead-job row would never leave
+       the queue. Dead rows never take a top-N slot.
+    3. The remaining (sendable) rows are ranked tier1_score DESC, created_at
+       DESC, and the top _DIGEST_BATCH_CAP (10) are emailed, with
+       total_new = number of sendable rows before the cap (the email then
+       says "your top 10 of N" and links to the app).
+    4. On a confirmed 2xx only: the sent rows get notified_at = now()
+       (notified_skip_reason untouched); the overflow rows get notified_at =
+       now() + notified_skip_reason='digest_cap'. They stay in matches_v2,
+       so the app still shows them — they're just never emailed. Before
+       2026-12-04 overflow stayed queued, so a 39-match backlog arrived as
+       20 oldest today + 19 tomorrow.
+    A failed send (or nothing queued, or email_on_match off) stamps nothing
+    beyond step 2, so the same rows are ranked again next run.
     """
     if not user.profile.get("email_on_match"):
         return False
 
-    backlog_rows = (
-        client.table("matches_v2").select("id,job_id,tier1_score,tier2")
+    backlog_rows = fetch_all(
+        client.table("matches_v2").select("id,job_id,tier1_score,tier2,created_at")
         .eq("user_id", user.user_id).is_("notified_at", "null")
-        .order("created_at").limit(_DIGEST_BATCH_CAP).execute().data
+        .order("created_at").order("id")
     )
     if not backlog_rows:
         return False
 
-    job_ids = [row["job_id"] for row in backlog_rows]
+    job_ids = list({row["job_id"] for row in backlog_rows})
     jobs = fetch_all_in(
         client.table("jobs"), "id", job_ids,
         select_cols="id,title,org,location_field,canonical_url,status,enrichment",
@@ -459,29 +475,36 @@ def _send_queued_digest(client, user, *, arm: str = _FULL_ARM) -> bool:
 
     now_iso = datetime.now(timezone.utc).isoformat()
     for reason, skip_ids in skip_ids_by_reason.items():
-        client.table("matches_v2").update({
-            "notified_at": now_iso, "notified_skip_reason": reason,
-        }).in_("id", skip_ids).execute()
+        _stamp_matches(client, skip_ids, {"notified_at": now_iso, "notified_skip_reason": reason})
 
     if not sendable_rows:
         return False
 
-    payload = _build_digest_payload(sendable_rows, jobs_by_id, arm=arm, user_id=user.user_id)
+    ranked = sorted(
+        sendable_rows, key=lambda r: (r["tier1_score"], r.get("created_at") or ""), reverse=True,
+    )
+    to_send, overflow = ranked[:_DIGEST_BATCH_CAP], ranked[_DIGEST_BATCH_CAP:]
+
+    payload = _build_digest_payload(to_send, jobs_by_id, arm=arm, user_id=user.user_id)
     try:
         # send_match_digest() never raises by contract, but this try/except
         # is a deliberate second layer of defense (see CLAUDE.md) — notified
         # reflects its actual return value (True only on a confirmed 2xx),
         # not just "was it called".
-        notified = send_match_digest(user.user_id, payload)
+        notified = send_match_digest(user.user_id, payload, total_new=len(ranked))
     except Exception as exc:
         log.warning("Match-digest email failed for user %s: %s", user.user_id, exc)
         notified = False
 
     if notified:
-        sent_ids = [row["id"] for row in sendable_rows]
-        client.table("matches_v2").update({
-            "notified_at": datetime.now(timezone.utc).isoformat(),
-        }).in_("id", sent_ids).execute()  # notified_skip_reason untouched — this is a real send, not a skip
+        sent_at = datetime.now(timezone.utc).isoformat()
+        # notified_skip_reason untouched for sent rows — a real send, not a skip
+        _stamp_matches(client, [row["id"] for row in to_send], {"notified_at": sent_at})
+        if overflow:
+            _stamp_matches(client, [row["id"] for row in overflow],
+                           {"notified_at": sent_at, "notified_skip_reason": "digest_cap"})
+            log.info("Digest for user %s: sent top %d of %d; %d stamped digest_cap (app-only)",
+                     user.user_id, len(to_send), len(ranked), len(overflow))
 
     return notified
 

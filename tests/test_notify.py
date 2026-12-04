@@ -145,3 +145,19 @@ def test_send_match_digest_skips_when_both_missing(monkeypatch):
 
     assert result is False
     assert called == []
+
+
+def test_send_match_digest_includes_total_new_only_when_given(monkeypatch):
+    _set_config(monkeypatch, url="https://example.org/digest", secret="topsecret")
+    bodies = []
+
+    def fake_post(url, *, json, headers, timeout):
+        bodies.append(json)
+        return _FakeResponse(200)
+
+    monkeypatch.setattr(notify.httpx, "post", fake_post)
+
+    assert notify.send_match_digest("u1", _MATCHES, total_new=39) is True
+    assert notify.send_match_digest("u1", _MATCHES) is True
+    assert bodies[0] == {"user_id": "u1", "matches": _MATCHES, "total_new": 39}
+    assert bodies[1] == {"user_id": "u1", "matches": _MATCHES}

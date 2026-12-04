@@ -17,8 +17,14 @@ log = logging.getLogger(__name__)
 _TIMEOUT_SECONDS = 10
 
 
-def send_match_digest(user_id: str, matches: list[dict]) -> bool:
-    """POST {user_id, matches} to MATCH_DIGEST_URL with the shared-secret header.
+def send_match_digest(user_id: str, matches: list[dict], *, total_new: int | None = None) -> bool:
+    """POST {user_id, matches[, total_new]} to MATCH_DIGEST_URL with the shared-secret header.
+
+    total_new (optional): how many sendable matches this user had queued
+    before the digest cap — the Edge Function shows a "your top N of
+    total_new" line only when it exceeds len(matches). Omitted from the body
+    when None, so the body is byte-identical to before for callers that
+    don't pass it.
 
     Never raises. Returns True only on a confirmed 2xx response — False for
     missing config, a request/network exception, or a non-2xx response.
@@ -47,10 +53,14 @@ def send_match_digest(user_id: str, matches: list[dict]) -> bool:
         )
         return False
 
+    body: dict = {"user_id": user_id, "matches": matches}
+    if total_new is not None:
+        body["total_new"] = total_new
+
     try:
         response = httpx.post(
             url,
-            json={"user_id": user_id, "matches": matches},
+            json=body,
             headers={"x-pipeline-secret": secret},
             timeout=_TIMEOUT_SECONDS,
         )

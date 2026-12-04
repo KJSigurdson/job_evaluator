@@ -460,7 +460,7 @@ def test_send_queued_digest_stamps_only_sent_ids_on_success(fake_client, monkeyp
         _match_row("other-user", "job-1", created_at="2026-11-01T00:00:00+00:00"),  # different user_id below
     ])
     fake_client.table("matches_v2").rows[2]["user_id"] = "someone-else"
-    monkeypatch.setattr(pipeline_v2, "send_match_digest", lambda user_id, matches: True)
+    monkeypatch.setattr(pipeline_v2, "send_match_digest", lambda user_id, matches, **_: True)
 
     result = _send_queued_digest(fake_client, user)
 
@@ -479,7 +479,7 @@ def test_send_queued_digest_failed_send_leaves_notified_at_null_for_retry(fake_c
     user = _user_context({"email_on_match": True})
     fake_client.seed("jobs", [_job()])
     fake_client.seed("matches_v2", [_match_row("m1", "job-1", created_at="2026-11-01T00:00:00+00:00")])
-    monkeypatch.setattr(pipeline_v2, "send_match_digest", lambda user_id, matches: False)
+    monkeypatch.setattr(pipeline_v2, "send_match_digest", lambda user_id, matches, **_: False)
 
     first = _send_queued_digest(fake_client, user)
     assert first is False
@@ -487,45 +487,149 @@ def test_send_queued_digest_failed_send_leaves_notified_at_null_for_retry(fake_c
     assert row["notified_at"] is None
 
     # Retried on a later call (e.g. next run) with the endpoint now healthy:
-    monkeypatch.setattr(pipeline_v2, "send_match_digest", lambda user_id, matches: True)
+    monkeypatch.setattr(pipeline_v2, "send_match_digest", lambda user_id, matches, **_: True)
     second = _send_queued_digest(fake_client, user)
     assert second is True
     assert fake_client.table("matches_v2").rows[0]["notified_at"] is not None
 
 
-def test_send_queued_digest_caps_at_batch_size_oldest_first(fake_client, monkeypatch):
-    """More than _DIGEST_BATCH_CAP eligible rows exist for this user — only
-    the oldest _DIGEST_BATCH_CAP get sent/stamped; the rest stay queued for
-    a later run."""
-    jobs = [_job(f"job-{i}") for i in range(25)]
-    fake_client.seed("jobs", jobs)
-    # Oldest first: job-0 is oldest (created_at increases with i), so the
-    # 20 oldest are job-0..job-19 — job-20..job-24 must stay un-stamped.
-    rows = [
-        _match_row(f"m{i}", f"job-{i}", created_at=f"2026-11-01T00:{i:02d}:00+00:00")
-        for i in range(25)
-    ]
-    fake_client.seed("matches_v2", rows)
-    sent_payloads = []
-    monkeypatch.setattr(
-        pipeline_v2, "send_match_digest",
-        lambda user_id, matches: (sent_payloads.append(matches), True)[1],
-    )
+def _capture_sends(monkeypatch, result=True):
+    sends = []
+
+    def _send(user_id, matches, **kwargs):
+        sends.append({"user_id": user_id, "matches": matches, **kwargs})
+        return result
+    monkeypatch.setattr(pipeline_v2, "send_match_digest", _send)
+    return sends
+
+
+def test_digest_batch_cap_is_ten():
+    assert pipeline_v2._DIGEST_BATCH_CAP == 10
+
+
+def test_send_queued_digest_sends_top_10_by_score_and_stamps_overflow_digest_cap(fake_client, monkeypatch):
+    """39 queued -> the 10 highest tier1_score are emailed (not the 10
+    oldest), the other 29 are stamped notified_skip_reason='digest_cap'
+    after the confirmed send, and the payload says total_new=39."""
+    n = 39
+    fake_client.seed("jobs", [_job(f"job-{i}") for i in range(n)])
+    # Score rises with i, created_at also rises with i: the OLDEST rows are
+    # the LOWEST scored, so oldest-first and top-by-score disagree completely.
+    fake_client.seed("matches_v2", [
+        _match_row(f"m{i}", f"job-{i}", created_at=f"2026-11-01T00:{i:02d}:00+00:00", tier1_score=50 + i)
+        for i in range(n)
+    ])
+    sends = _capture_sends(monkeypatch)
     user = _user_context({"email_on_match": True})
 
-    result = _send_queued_digest(fake_client, user)
+    assert _send_queued_digest(fake_client, user) is True
 
-    assert result is True
-    [payload] = sent_payloads
-    assert len(payload) == pipeline_v2._DIGEST_BATCH_CAP
-    sent_urls = {m["url"] for m in payload}
-    assert sent_urls == {f"https://example.org/job-{i}" for i in range(20)}
+    [send] = sends
+    assert send["total_new"] == n
+    top = set(range(n - 10, n))
+    assert [m["url"] for m in send["matches"]] == [f"https://example.org/job-{i}" for i in sorted(top, reverse=True)]
 
-    rows_by_job = {r["job_id"]: r for r in fake_client.table("matches_v2").rows}
-    for i in range(20):
-        assert rows_by_job[f"job-{i}"]["notified_at"] is not None
-    for i in range(20, 25):
-        assert rows_by_job[f"job-{i}"]["notified_at"] is None
+    rows_by_id = {r["id"]: r for r in fake_client.table("matches_v2").rows}
+    for i in range(n):
+        row = rows_by_id[f"m{i}"]
+        assert row["notified_at"] is not None
+        assert row["notified_skip_reason"] == (None if i in top else "digest_cap")
+    assert sum(r["notified_skip_reason"] == "digest_cap" for r in rows_by_id.values()) == 29
+
+
+def test_send_queued_digest_ties_broken_by_newest_first(fake_client, monkeypatch):
+    fake_client.seed("jobs", [_job(f"job-{i}") for i in range(12)])
+    fake_client.seed("matches_v2", [
+        _match_row(f"m{i}", f"job-{i}", created_at=f"2026-11-01T00:{i:02d}:00+00:00", tier1_score=80)
+        for i in range(12)
+    ])
+    sends = _capture_sends(monkeypatch)
+
+    _send_queued_digest(fake_client, _user_context({"email_on_match": True}))
+
+    sent = [m["url"] for m in sends[0]["matches"]]
+    assert sent == [f"https://example.org/job-{i}" for i in range(11, 1, -1)]  # job-11..job-2
+
+
+def test_send_queued_digest_failed_send_stamps_nothing_even_with_overflow(fake_client, monkeypatch):
+    fake_client.seed("jobs", [_job(f"job-{i}") for i in range(15)])
+    fake_client.seed("matches_v2", [
+        _match_row(f"m{i}", f"job-{i}", created_at=f"2026-11-01T00:{i:02d}:00+00:00", tier1_score=60 + i)
+        for i in range(15)
+    ])
+    _capture_sends(monkeypatch, result=False)
+
+    assert _send_queued_digest(fake_client, _user_context({"email_on_match": True})) is False
+
+    for row in fake_client.table("matches_v2").rows:
+        assert row["notified_at"] is None
+        assert row["notified_skip_reason"] is None
+
+
+def test_send_queued_digest_under_cap_sends_all_no_digest_cap(fake_client, monkeypatch):
+    """<= 10 queued: every sendable row is emailed and stamped as sent;
+    nothing is stamped digest_cap; total_new equals the number sent."""
+    fake_client.seed("jobs", [_job(f"job-{i}") for i in range(3)])
+    fake_client.seed("matches_v2", [
+        _match_row(f"m{i}", f"job-{i}", created_at=f"2026-11-01T00:{i:02d}:00+00:00") for i in range(3)
+    ])
+    sends = _capture_sends(monkeypatch)
+
+    assert _send_queued_digest(fake_client, _user_context({"email_on_match": True})) is True
+
+    [send] = sends
+    assert len(send["matches"]) == 3 and send["total_new"] == 3
+    for row in fake_client.table("matches_v2").rows:
+        assert row["notified_at"] is not None
+        assert row["notified_skip_reason"] is None
+
+
+def test_send_queued_digest_closed_jobs_skipped_and_never_take_a_top_slot(fake_client, monkeypatch):
+    """Closed/missing jobs are stamped job_closed/job_missing as before and
+    are excluded BEFORE ranking: the highest-scored rows here are dead, yet
+    10 live rows are still sent and total_new counts live rows only."""
+    live = [_job(f"live-{i}") for i in range(11)]
+    dead = [_job(f"dead-{i}", status="closed") for i in range(3)]
+    fake_client.seed("jobs", live + dead)
+    rows = [_match_row(f"m-live-{i}", f"live-{i}", created_at=f"2026-11-01T00:{i:02d}:00+00:00", tier1_score=60 + i)
+            for i in range(11)]
+    rows += [_match_row(f"m-dead-{i}", f"dead-{i}", created_at="2026-11-01T01:00:00+00:00", tier1_score=99)
+             for i in range(3)]
+    rows += [_match_row("m-gone", "job-gone", created_at="2026-11-01T01:00:00+00:00", tier1_score=99)]
+    fake_client.seed("matches_v2", rows)
+    sends = _capture_sends(monkeypatch)
+
+    _send_queued_digest(fake_client, _user_context({"email_on_match": True}))
+
+    [send] = sends
+    assert send["total_new"] == 11
+    assert len(send["matches"]) == 10
+    assert all("live-" in m["url"] for m in send["matches"])
+    rows_by_id = {r["id"]: r for r in fake_client.table("matches_v2").rows}
+    for i in range(3):
+        assert rows_by_id[f"m-dead-{i}"]["notified_skip_reason"] == "job_closed"
+    assert rows_by_id["m-gone"]["notified_skip_reason"] == "job_missing"
+    assert rows_by_id["m-live-0"]["notified_skip_reason"] == "digest_cap"  # lowest live score
+    assert rows_by_id["m-live-10"]["notified_skip_reason"] is None
+
+
+def test_send_queued_digest_overflow_stamping_is_chunked(fake_client, monkeypatch):
+    """A large backlog must not produce one unbounded .in_() (CLAUDE.md)."""
+    from src.supabase_client import _IN_FILTER_CHUNK_SIZE
+    n = 250
+    fake_client.seed("jobs", [_job(f"job-{i}") for i in range(n)])
+    fake_client.seed("matches_v2", [
+        _match_row(f"m{i}", f"job-{i}", created_at=f"2026-11-01T{i // 60:02d}:{i % 60:02d}:00+00:00")
+        for i in range(n)
+    ])
+    _capture_sends(monkeypatch)
+
+    _send_queued_digest(fake_client, _user_context({"email_on_match": True}))
+
+    rows = fake_client.table("matches_v2").rows
+    assert sum(r["notified_skip_reason"] == "digest_cap" for r in rows) == n - 10
+    in_sizes = [size for col, size in fake_client.table("matches_v2").in_call_sizes if col == "id"]
+    assert in_sizes and max(in_sizes) <= _IN_FILTER_CHUNK_SIZE
 
 
 def test_send_queued_digest_skips_closed_job_and_stamps_skip_reason(fake_client, monkeypatch):
@@ -542,7 +646,7 @@ def test_send_queued_digest_skips_closed_job_and_stamps_skip_reason(fake_client,
     sent_payloads = []
     monkeypatch.setattr(
         pipeline_v2, "send_match_digest",
-        lambda user_id, matches: (sent_payloads.append(matches), True)[1],
+        lambda user_id, matches, **_: (sent_payloads.append(matches), True)[1],
     )
 
     result = _send_queued_digest(fake_client, user)
@@ -570,7 +674,7 @@ def test_send_queued_digest_skips_missing_job_even_when_send_fails(fake_client, 
         _match_row("m-open", "job-open", created_at="2026-11-01T00:00:00+00:00"),
         _match_row("m-gone", "job-gone", created_at="2026-11-01T00:01:00+00:00"),
     ])
-    monkeypatch.setattr(pipeline_v2, "send_match_digest", lambda user_id, matches: False)
+    monkeypatch.setattr(pipeline_v2, "send_match_digest", lambda user_id, matches, **_: False)
 
     result = _send_queued_digest(fake_client, user)
 
@@ -821,7 +925,7 @@ def test_finish_user_matching_sends_digest_when_email_on_match_and_new_matches(f
     })
     digest_calls = []
 
-    def _fake_send(user_id, matches):
+    def _fake_send(user_id, matches, **_):
         digest_calls.append((user_id, matches))
         return True  # confirmed 2xx
 
@@ -854,7 +958,7 @@ def test_finish_user_matching_notified_false_when_digest_returns_false(fake_clie
     monkeypatch.setattr(pipeline_v2, "run_tier2_enrich", lambda *a, **k: {
         "considered": 1, "enriched": 1, "skipped_below_threshold": 0, "failed": 0,
     })
-    monkeypatch.setattr(pipeline_v2, "send_match_digest", lambda user_id, matches: False)
+    monkeypatch.setattr(pipeline_v2, "send_match_digest", lambda user_id, matches, **_: False)
 
     result = _finish_user_matching(fake_client, object(), user, prep, dry_run=False)
 
@@ -1681,7 +1785,7 @@ def test_run_shortlist_only_arm_omits_why_fits_end_to_end(fake_client, monkeypat
     sent_payloads = []
     monkeypatch.setattr(
         pipeline_v2, "send_match_digest",
-        lambda user_id, matches: (sent_payloads.append(matches), True)[1],
+        lambda user_id, matches, **_: (sent_payloads.append(matches), True)[1],
     )
 
     run(only_user_id="u1", _client=fake_client, _anthropic_client=object())
@@ -1709,7 +1813,7 @@ def test_run_full_arm_includes_why_fits_end_to_end(fake_client, monkeypatch):
     sent_payloads = []
     monkeypatch.setattr(
         pipeline_v2, "send_match_digest",
-        lambda user_id, matches: (sent_payloads.append(matches), True)[1],
+        lambda user_id, matches, **_: (sent_payloads.append(matches), True)[1],
     )
 
     run(only_user_id="u1", _client=fake_client, _anthropic_client=object())
@@ -1747,7 +1851,7 @@ def test_run_skip_fetch_does_not_resend_already_notified_matches(fake_client, mo
     sent_payloads = []
     monkeypatch.setattr(
         pipeline_v2, "send_match_digest",
-        lambda user_id, matches: (sent_payloads.append(matches), True)[1],
+        lambda user_id, matches, **_: (sent_payloads.append(matches), True)[1],
     )
 
     run(skip_fetch=True, _client=fake_client, _anthropic_client=object())

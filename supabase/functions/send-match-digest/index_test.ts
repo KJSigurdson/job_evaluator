@@ -47,3 +47,45 @@ Deno.test("renderRateLinks: absent fields -> nothing rendered; job link unchange
   assertEquals(html.includes('href="https://x.example/j"'), true);
   assertEquals(html.includes("/rate?"), false);
 });
+
+Deno.test("renderCapNote: shown only when total_new exceeds the number sent", () => {
+  assertEquals(mod.renderCapNote(3, null), "");
+  assertEquals(mod.renderCapNote(3, 3), "");
+  assertEquals(mod.renderCapNote(10, 10), "");
+  const note = mod.renderCapNote(10, 39);
+  assertEquals(note.includes("Your top 10 of 39 new matches."), true);
+  assertEquals(note.includes("See all in True North →"), true);
+  assertEquals(note.includes(`href="${mod.MATCHES_PAGE_URL.replace(/&/g, "&amp;")}"`), true);
+});
+
+Deno.test("renderHtml: a normal small digest is unchanged by total_new", () => {
+  const without = mod.renderHtml([baseMatch], "Ana");
+  assertEquals(mod.renderHtml([baseMatch], "Ana", 1), without);
+  assertEquals(without.includes("See all in True North"), false);
+  const capped = mod.renderHtml([baseMatch], "Ana", 5);
+  assertEquals(capped.includes("Your top 1 of 5 new matches."), true);
+  // Footer link untouched.
+  assertEquals(capped.includes("https://truenorthjobsearch.org/profile?utm_source=digest"), true);
+});
+
+Deno.test("buildSubject: capped digest counts total_new", () => {
+  assertEquals(mod.buildSubject(10, 39), "39 new roles matched your profile");
+  assertEquals(mod.buildSubject(1, 4), "4 new roles matched your profile");
+});
+
+Deno.test("buildSubject: uncapped keeps the current subject, incl. singular", () => {
+  assertEquals(mod.buildSubject(1, null), "1 new role matched your profile");
+  assertEquals(mod.buildSubject(1, 1), "1 new role matched your profile");
+  assertEquals(mod.buildSubject(3, null), "3 new roles matched your profile");
+  assertEquals(mod.buildSubject(3, 3), "3 new roles matched your profile");
+  assertEquals(mod.buildSubject(3, 2), "3 new roles matched your profile");
+});
+
+Deno.test("footer: 'Manage match emails' with the unchanged URL + UTM params", () => {
+  const html = mod.renderHtml([baseMatch], null);
+  const url = "https://truenorthjobsearch.org/profile?utm_source=digest&utm_medium=email" +
+    "&utm_campaign=match_digest&utm_content=profile_unsubscribe";
+  assertEquals(html.includes(`<a href="${url}">Manage match emails</a>.`), true);
+  assertEquals(html.includes("Turn them off"), false);
+  assertEquals(html.includes("Profile page"), false);
+});
