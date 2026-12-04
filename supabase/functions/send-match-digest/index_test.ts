@@ -65,7 +65,7 @@ Deno.test("renderHtml: a normal small digest is unchanged by total_new", () => {
   const capped = mod.renderHtml([baseMatch], "Ana", 5);
   assertEquals(capped.includes("Your top 1 of 5 new matches."), true);
   // Footer link untouched.
-  assertEquals(capped.includes("https://truenorthjobsearch.org/profile?utm_source=digest"), true);
+  assertEquals(capped.includes("https://truenorthjobsearch.org/preferences?utm_source=digest"), true);
 });
 
 Deno.test("buildSubject: capped digest counts total_new", () => {
@@ -81,11 +81,12 @@ Deno.test("buildSubject: uncapped keeps the current subject, incl. singular", ()
   assertEquals(mod.buildSubject(3, 2), "3 new roles matched your profile");
 });
 
-Deno.test("footer: 'Manage match emails' with the unchanged URL + UTM params", () => {
+Deno.test("footer: 'Manage match emails' -> /preferences, UTM params unchanged", () => {
   const html = mod.renderHtml([baseMatch], null);
-  const url = "https://truenorthjobsearch.org/profile?utm_source=digest&utm_medium=email" +
+  const url = "https://truenorthjobsearch.org/preferences?utm_source=digest&utm_medium=email" +
     "&utm_campaign=match_digest&utm_content=profile_unsubscribe";
   assertEquals(html.includes(`<a href="${url}">Manage match emails</a>.`), true);
   assertEquals(html.includes("Turn them off"), false);
   assertEquals(html.includes("Profile page"), false);
+  assertEquals(html.includes("truenorthjobsearch.org/profile"), false);
 });

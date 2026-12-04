@@ -202,7 +202,7 @@ export function renderHtml(matches: DigestMatch[], name: string | null, totalNew
     <table style="width:100%;border-collapse:collapse;">${rows}</table>
     <p style="font-size:12px;color:#999;margin-top:24px;">
       You're getting this because you signed up for True North match emails.
-      <a href="https://truenorthjobsearch.org/profile?utm_source=digest&utm_medium=email&utm_campaign=match_digest&utm_content=profile_unsubscribe">Manage match emails</a>.
+      <a href="https://truenorthjobsearch.org/preferences?utm_source=digest&utm_medium=email&utm_campaign=match_digest&utm_content=profile_unsubscribe">Manage match emails</a>.
     </p>
   </div>`;
 }
