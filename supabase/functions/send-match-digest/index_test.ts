@@ -1,4 +1,4 @@
-import { assertEquals } from "jsr:@std/assert@1";
+import { assert, assertEquals } from "jsr:@std/assert@1";
 import { importFunction } from "../_test_support.ts";
 
 const mod = await importFunction<typeof import("./index.ts")>(new URL("./index.ts", import.meta.url).href);
@@ -89,4 +89,16 @@ Deno.test("footer: 'Manage match emails' -> /preferences, UTM params unchanged",
   assertEquals(html.includes("Turn them off"), false);
   assertEquals(html.includes("Profile page"), false);
   assertEquals(html.includes("truenorthjobsearch.org/profile"), false);
+});
+
+Deno.test("renderHtml: shows the job summary under the title, not why_fits", () => {
+  const m = { ...baseMatch, summary: "Org does X; role owns Y.", why_fits: "- Bullet one. - Bullet two." };
+  const html = mod.renderHtml([m], null);
+  assert(html.includes("Org does X; role owns Y."));
+  assert(!html.includes("Bullet one"));
+});
+
+Deno.test("renderHtml: no summary renders no text block", () => {
+  const html = mod.renderHtml([{ ...baseMatch, why_fits: "- Bullet one." }], null);
+  assert(!html.includes("Bullet one"));
 });

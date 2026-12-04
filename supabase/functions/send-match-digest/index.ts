@@ -14,7 +14,12 @@ interface DigestMatch {
   org: string | null;
   location: string | null;
   fit_score: number | null;
-  why_fits: string | null;
+  // Still sent by the pipeline for the full arm, but no longer rendered
+  // (2026-12-04: the run-on bullet block was unreadable in email).
+  why_fits?: string | null;
+  // jobs.enrichment.summary — neutral ~100-word role description, sent for
+  // every arm. This is the text shown under each title.
+  summary?: string | null;
   url: string | null;
   // Match-feedback links (src/feedback_token.py) — optional; absent when the
   // pipeline has no MATCH_FEEDBACK_SECRET. They open the /rate page, which
@@ -189,7 +194,7 @@ export function renderHtml(matches: DigestMatch[], name: string | null, totalNew
       <tr><td style="padding:16px 0;border-bottom:1px solid #eee;">
         <div style="font-size:16px;margin-bottom:4px;">${titleLine}</div>
         <div style="font-size:13px;color:#666;margin-bottom:6px;">${org}${loc}${pct ? ` · <strong style="color:#2a7;">${pct}</strong>` : ""}</div>
-        ${m.why_fits ? `<div style="font-size:14px;color:#333;line-height:1.4;">${esc(m.why_fits)}</div>` : ""}
+        ${m.summary ? `<div style="font-size:14px;color:#333;line-height:1.5;margin-bottom:8px;">${esc(m.summary)}</div>` : ""}
         ${renderRateLinks(m)}
       </td></tr>`;
   }).join("");
