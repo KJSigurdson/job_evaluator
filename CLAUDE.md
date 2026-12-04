@@ -27,6 +27,9 @@ python -m pytest tests/
 
 # Run a single test file
 python -m pytest tests/test_gate_v2.py -v
+
+# "Why am I not getting matches?" — read-only per-user funnel (runs, eligibility, gate, Tier 1 verdicts, matches)
+python -m scripts.diagnose_matches --user-id <uuid> [--days 30] [--job "<title/org substring or URL>"]
 ```
 
 ## Architecture — v2 (active)
@@ -68,7 +71,19 @@ src/
   gate_v2.py                      # hard-constraint gate against a jobs row's structured enrichment (not raw text):
                                    # location (work_arrangement mode/remote_scope/eligible_regions, falling back to
                                    # location_field text for hybrid/onsite), seniority (enrichment.seniority buckets),
-                                   # posting_type (excludes volunteer/funding by default, null treated as job)
+                                   # posting_type (excludes volunteer/funding by default, null treated as job).
+                                   # Remote region_restricted jobs: _region_overlap resolves BOTH sides to ISO codes
+                                   # via regions.py and intersects; a job region resolving to nothing keeps the old
+                                   # raw word-boundary match
+  regions.py                      # static data, no dependency: COUNTRY_NAMES (ISO alpha-2 -> names; "UK" -> GB),
+                                   # REGION_GROUPS (EU/EEA/Europe/Nordics/EMEA/LATAM/APAC/...), codes_for_region()
+                                   # (job eligible_regions entry) and codes_for_user_token() (user free text).
+                                   # DELIBERATE, do not "fix": bare 2-letter codes in user text are NOT countries
+                                   # ("Cambridge, MA" is not Morocco); a trailing ", <US state code>" or "Washington
+                                   # DC" -> US only when no country was named — so "Berlin, DE" reads as Delaware
+                                   # -> US (indistinguishable; only ever ADDS US jobs). Full state names -> US
+                                   # except "Georgia" (stays GE). Job code "LA" -> LATAM ∪ Laos, "AS" -> Asia ∪
+                                   # American Samoa (dataset usage; union so a wrong guess only widens)
   match_v2.py                     # gate_v2 survivors -> pgvector cosine rerank to TOP_N=40 via the match_v2_top_jobs()
                                    # SQL RPC (similarity computed in Postgres, not Python); fetch_matched_job_ids()
                                    # for the already-matched skip-set (see Data flow)
