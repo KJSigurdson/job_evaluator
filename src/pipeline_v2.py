@@ -94,6 +94,7 @@ from src.adapters.iap import IAPAdapter
 from src.adapters.probably_good import ProbablyGoodAdapter
 from src.closure import close_jobs
 from src.enrich_jobs import enrich_jobs as run_enrich_jobs
+from src.feedback_token import rate_links
 from src.ingest import ingest as run_ingest
 from src.match_v2 import fetch_matched_job_ids, gate_survivors_with_rejections, vector_rerank
 from src.notify import send_match_digest
@@ -291,6 +292,7 @@ def _digest_link_url(match_id: str, canonical_url: str | None, *, click_secret: 
 
 def _build_digest_payload(
     matches_v2_rows: list[dict], jobs_by_id: dict[str, dict], *, arm: str = _FULL_ARM,
+    user_id: str | None = None,
 ) -> list[dict]:
     """Map v2's matches_v2 rows into v1's exact digest payload shape
     ({title, org, location, fit_score, why_fits, url}) — notify.send_match_digest
@@ -340,7 +342,17 @@ def _build_digest_payload(
     never per-arm. Falls back to the raw canonical_url, logged once per
     call (not once per match — would spam the log otherwise) at WARNING if
     the secret isn't configured, since click tracking must never be a
-    reason to break the digest link itself."""
+    reason to break the digest link itself.
+
+    rate_up_url/rate_down_url are the 👍/👎 match-feedback links (see
+    src.feedback_token) — sent for EVERY arm, only when MATCH_FEEDBACK_SECRET
+    is set AND user_id is given (the token signs match_id + user_id). Both
+    keys are omitted otherwise, and the template then renders no rating row;
+    a missing secret is logged once per call, never blocks the digest. The
+    links open truenorthjobsearch.org/rate, which records nothing on GET."""
+    feedback_secret = os.environ.get("MATCH_FEEDBACK_SECRET")
+    if not feedback_secret:
+        log.warning("MATCH_FEEDBACK_SECRET not set — digest sent without 👍/👎 rating links this run")
     click_secret = os.environ.get("CLICK_LINK_SECRET")
     if not click_secret:
         log.warning(
@@ -366,6 +378,8 @@ def _build_digest_payload(
             entry["summary"] = summary
         if arm != _SHORTLIST_ONLY_ARM:
             entry["why_fits"] = tier2.get("why_fits")
+        if feedback_secret and user_id and row.get("id"):
+            entry.update(rate_links(feedback_secret, row["id"], user_id))
         payload.append(entry)
     return payload
 
@@ -452,7 +466,7 @@ def _send_queued_digest(client, user, *, arm: str = _FULL_ARM) -> bool:
     if not sendable_rows:
         return False
 
-    payload = _build_digest_payload(sendable_rows, jobs_by_id, arm=arm)
+    payload = _build_digest_payload(sendable_rows, jobs_by_id, arm=arm, user_id=user.user_id)
     try:
         # send_match_digest() never raises by contract, but this try/except
         # is a deliberate second layer of defense (see CLAUDE.md) — notified

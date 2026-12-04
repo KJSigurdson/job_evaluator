@@ -31,3 +31,19 @@ Deno.test("every tag value matches Resend's charset", () => {
     assertEquals(/^[A-Za-z0-9_-]{1,256}$/.test(t.name), true, t.name);
   }
 });
+
+const baseMatch = { title: "Role", org: "Org", location: null, fit_score: 0.8, why_fits: null, url: "https://x.example/j" };
+
+Deno.test("renderRateLinks: both links rendered, URLs escaped", () => {
+  const html = mod.renderRateLinks({ ...baseMatch, rate_up_url: "https://truenorthjobsearch.org/rate?t=a&r=up", rate_down_url: "https://truenorthjobsearch.org/rate?t=a&r=down" });
+  assertEquals(html.includes('href="https://truenorthjobsearch.org/rate?t=a&amp;r=up"'), true);
+  assertEquals(html.includes('href="https://truenorthjobsearch.org/rate?t=a&amp;r=down"'), true);
+  assertEquals(html.includes("Good match 👍") && html.includes("Not for me 👎"), true);
+});
+
+Deno.test("renderRateLinks: absent fields -> nothing rendered; job link unchanged", () => {
+  assertEquals(mod.renderRateLinks(baseMatch), "");
+  const html = mod.renderHtml([baseMatch], null);
+  assertEquals(html.includes('href="https://x.example/j"'), true);
+  assertEquals(html.includes("/rate?"), false);
+});

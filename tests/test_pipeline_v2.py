@@ -41,6 +41,7 @@ def _no_click_link_secret_by_default(monkeypatch):
     environment (e.g. a dev's .env sourced into the same shell pytest runs
     in) would make this file's url assertions non-deterministic."""
     monkeypatch.delenv("CLICK_LINK_SECRET", raising=False)
+    monkeypatch.delenv("MATCH_FEEDBACK_SECRET", raising=False)
 
 
 def _profile_row(**kwargs) -> dict:
@@ -2022,3 +2023,51 @@ def test_run_tier1_not_submitted_in_dry_run(fake_client, monkeypatch):
     monkeypatch.setattr(pipeline_v2, "rerank_tier1_batch", _should_not_run)
 
     run(dry_run=True, _client=fake_client, _anthropic_client=object())
+
+
+# ---------------------------------------------------------------------------
+# _build_digest_payload — 👍/👎 match-feedback links (MATCH_FEEDBACK_SECRET)
+# ---------------------------------------------------------------------------
+
+def test_build_digest_payload_rate_links_signed_for_match_and_user(monkeypatch):
+    from urllib.parse import parse_qs, urlparse
+
+    from src.feedback_token import verify_feedback_token
+
+    monkeypatch.setenv("MATCH_FEEDBACK_SECRET", "fb-secret")
+    rows = [{"id": "match-1", "job_id": "job-1", "tier1_score": 80, "tier2": {}}]
+
+    entry = _build_digest_payload(rows, {"job-1": _job()}, user_id="user-1")[0]
+
+    up, down = urlparse(entry["rate_up_url"]), urlparse(entry["rate_down_url"])
+    assert f"{up.scheme}://{up.netloc}{up.path}" == "https://truenorthjobsearch.org/rate"
+    assert parse_qs(up.query)["r"] == ["up"] and parse_qs(down.query)["r"] == ["down"]
+    token = parse_qs(up.query)["t"][0]
+    assert parse_qs(down.query)["t"] == [token]
+    match_id, user_id, _exp = verify_feedback_token("fb-secret", token)
+    assert (match_id, user_id) == ("match-1", "user-1")
+    # The job link itself is untouched by feedback links.
+    assert entry["url"] == "https://example.org/job-1"
+
+
+def test_build_digest_payload_rate_links_sent_for_both_arms(monkeypatch):
+    monkeypatch.setenv("MATCH_FEEDBACK_SECRET", "fb-secret")
+    rows = [{"id": "match-1", "job_id": "job-1", "tier1_score": 80, "tier2": {}}]
+    for arm in ("full", "shortlist_only"):
+        entry = _build_digest_payload(rows, {"job-1": _job()}, arm=arm, user_id="user-1")[0]
+        assert "rate_up_url" in entry and "rate_down_url" in entry
+
+
+def test_build_digest_payload_omits_rate_links_when_secret_unset(caplog):
+    rows = [{"id": "match-1", "job_id": "job-1", "tier1_score": 80, "tier2": {}}]
+    with caplog.at_level("WARNING"):
+        entry = _build_digest_payload(rows, {"job-1": _job()}, user_id="user-1")[0]
+    assert "rate_up_url" not in entry and "rate_down_url" not in entry
+    assert any("MATCH_FEEDBACK_SECRET" in r.getMessage() for r in caplog.records)
+
+
+def test_build_digest_payload_omits_rate_links_without_user_id(monkeypatch):
+    monkeypatch.setenv("MATCH_FEEDBACK_SECRET", "fb-secret")
+    rows = [{"id": "match-1", "job_id": "job-1", "tier1_score": 80, "tier2": {}}]
+    entry = _build_digest_payload(rows, {"job-1": _job()})[0]
+    assert "rate_up_url" not in entry

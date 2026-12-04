@@ -16,6 +16,11 @@ interface DigestMatch {
   fit_score: number | null;
   why_fits: string | null;
   url: string | null;
+  // Match-feedback links (src/feedback_token.py) — optional; absent when the
+  // pipeline has no MATCH_FEEDBACK_SECRET. They open the /rate page, which
+  // records nothing until the user's browser POSTs to match-feedback.
+  rate_up_url?: string | null;
+  rate_down_url?: string | null;
 }
 
 // Resend send tags — read back by resend-webhook (data.tags.category etc.)
@@ -141,7 +146,16 @@ function esc(s: string | null | undefined): string {
   ));
 }
 
-function renderHtml(matches: DigestMatch[], name: string | null): string {
+export function renderRateLinks(m: DigestMatch): string {
+  if (!m.rate_up_url || !m.rate_down_url) return "";
+  const link = "color:#555;text-decoration:none;border:1px solid #ddd;border-radius:14px;padding:3px 10px;";
+  return `<div style="font-size:13px;margin-top:8px;">
+          <a href="${esc(m.rate_up_url)}" style="${link}">Good match 👍</a>
+          &nbsp;<a href="${esc(m.rate_down_url)}" style="${link}">Not for me 👎</a>
+        </div>`;
+}
+
+export function renderHtml(matches: DigestMatch[], name: string | null): string {
   const greeting = name ? `Hi ${esc(name)},` : "Hi,";
   const rows = matches.map((m) => {
     const pct = m.fit_score != null ? `${Math.round(m.fit_score * 100)}% fit` : "";
@@ -155,6 +169,7 @@ function renderHtml(matches: DigestMatch[], name: string | null): string {
         <div style="font-size:16px;margin-bottom:4px;">${titleLine}</div>
         <div style="font-size:13px;color:#666;margin-bottom:6px;">${org}${loc}${pct ? ` · <strong style="color:#2a7;">${pct}</strong>` : ""}</div>
         ${m.why_fits ? `<div style="font-size:14px;color:#333;line-height:1.4;">${esc(m.why_fits)}</div>` : ""}
+        ${renderRateLinks(m)}
       </td></tr>`;
   }).join("");
 
