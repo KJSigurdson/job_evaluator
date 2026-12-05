@@ -102,3 +102,9 @@ Deno.test("renderHtml: no summary renders no text block", () => {
   const html = mod.renderHtml([{ ...baseMatch, why_fits: "- Bullet one." }], null);
   assert(!html.includes("Bullet one"));
 });
+
+Deno.test("senderFrom: 'True North' display name, address from MATCH_EMAIL_FROM unchanged", () => {
+  assertEquals(mod.senderFrom("noreply@truenorthjobsearch.org"), "True North <noreply@truenorthjobsearch.org>");
+  assertEquals(mod.senderFrom("Old Name <noreply@truenorthjobsearch.org>"), "True North <noreply@truenorthjobsearch.org>");
+  assertEquals(mod.REPLY_TO, "kalle@truenorthjobsearch.org");
+});

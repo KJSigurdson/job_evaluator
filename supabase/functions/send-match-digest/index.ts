@@ -51,6 +51,17 @@ export function buildTags(isAdmin: boolean, arm: string | null | undefined) {
   ];
 }
 
+// Sender display name + reply-to. The address itself stays whatever the
+// MATCH_EMAIL_FROM secret holds (bare "a@b" or "Name <a@b>"); only the
+// display name is set here.
+export const SENDER_NAME = "True North";
+export const REPLY_TO = "kalle@truenorthjobsearch.org";
+
+export function senderFrom(raw: string): string {
+  const m = raw.match(/<([^<>]+)>\s*$/);
+  return `${SENDER_NAME} <${(m ? m[1] : raw).trim()}>`;
+}
+
 Deno.serve(async (req) => {
   const reqId = crypto.randomUUID().slice(0, 8);
   if (req.method !== "POST") return json({ error: "method_not_allowed" }, 405);
@@ -138,7 +149,7 @@ Deno.serve(async (req) => {
       Authorization: `Bearer ${RESEND_API_KEY}`,
       "Content-Type": "application/json",
     },
-    body: JSON.stringify({ from: FROM, to: email, subject, html, tags }),
+    body: JSON.stringify({ from: senderFrom(FROM), reply_to: REPLY_TO, to: email, subject, html, tags }),
   });
 
   if (!resp.ok) {
