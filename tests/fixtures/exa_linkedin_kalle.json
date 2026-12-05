@@ -1,0 +1,191 @@
+{
+  "_note": "Exa /search response captured 2026-12-05 (one live call, profile owner consented), trimmed for a public repo: JSON structure, entity workHistory/educationHistory, and the exact heading + date-line layouts are real; name, headline, About text and employer write-ups are placeholders (write-ups keep Exa's '<Org> is a … company. … has N employees … Headquartered in …' shape); other sections dropped. results[1..2] were other people (namesakes) and are redacted stubs.",
+  "requestId": "23f6d3559d01b0697cc28ec3a5689782",
+  "resolvedSearchType": "",
+  "results": [
+    {
+      "id": "https://exa.ai/library/person/l4c1qt25sms",
+      "title": "Placeholder Person",
+      "url": "https://linkedin.com/in/karl-johan-sigurdson-%F0%9F%94%B8-3133a23a",
+      "publishedDate": "2026-11-08T06:28:27.000Z",
+      "text": "# Placeholder Person\n\nPlaceholder headline.\n\n## About\n\nPlaceholder about text.\n\n## Experience\n\n### Associate Director Customer Data & Insights - [Etraveli Group](https://www.linkedin.com/company/etraveli-group) (Current)\n\nFeb 2026 - Present (9 months)\n\nLevel: Director\n\nEtraveli Group is a Placeholder company. Etraveli Group has 1-10 employees. Headquartered in Placeholder.\n\n### Co-founder - [Invisible Hand](https://www.linkedin.com/company/invisible-hand-systems) (Current)\n\nMay 2020 - Present (5 years and 9 months) in Alnö\n\nDepartment: Consulting • Level: Founder\n\nInvisible Hand is a Placeholder company. Invisible Hand has 1-10 employees. Headquartered in Placeholder.\n\n### Head of Data & Analytics Northern Europe - [IVC Evidensia](https://www.linkedin.com/company/ivc-evidensia)\n\nJul 2024 - Feb 2026 (1 year and 7 months)\n\nLevel: Director\n\nIVC Evidensia is a Placeholder company. IVC Evidensia has 1-10 employees. Headquartered in Placeholder.\n\n### Product Owner - [Evidensia Djursjukvård](https://www.linkedin.com/company/evidensia-djursjukvard)\n\nFeb 2021 - Jul 2024 (3 years and 5 months)\n\nDepartment: Product • Level: Specialist\n\nEvidensia Djursjukvård is a Placeholder company. Evidensia Djursjukvård has 1-10 employees. Headquartered in Placeholder.\n\n### [SAS - Scandinavian Airlines](https://www.linkedin.com/company/flysas)\n\n#### Head of Business Control IT & Digital\n\nMay 2019 - Feb 2021 (1 year and 9 months) in Stockholm, Stockholm County, Sweden\n\nLevel: Director\n\n#### Business Controller\n\nApr 2018 - May 2019 (1 year and 1 month) in Stockholm, Stockholm County, Sweden\n\nDepartment: Finance & Accounting • Level: Senior\n\nSAS - Scandinavian Airlines is a Placeholder company. SAS - Scandinavian Airlines has 1-10 employees. Headquartered in Placeholder.\n\n### Business Analyst - Reddal\n\nAug 2016 - Mar 2018 (1 year and 7 months) in Helsinki, Uusimaa, Finland\n\nDepartment: Consulting • Level: Specialist\n\n### Data Analyst - Big Heart Sweden AB\n\nJul 2015 - Jul 2016 (1 year) in Stockholm, Stockholm County, Sweden\n\nDepartment: Research • Level: Specialist\n\n### Teacher Assistant - [Hanken School of Economics](https://www.linkedin.com/school/hanken-svenska-handelshogskolan)\n\nSep 2013 - Mar 2016 (2 years and 6 months) in Helsinki, Uusimaa, Finland\n\nDepartment: Education • Level: Specialist\n\nHanken School of Economics is a Placeholder company. Hanken School of Economics has 1-10 employees. Headquartered in Placeholder.\n\n## Education\n\n### [Hanken School of Economics](https://www.linkedin.com/school/hanken-svenska-handelshogskolan)\n\n2011 - 2016 (5 years) in Helsinki, Southern Finland, Finland\n\nHanken School of Economics is a Placeholder company. Hanken School of Economics has 1-10 employees. Headquartered in Placeholder.\n\n### Sandbacka Gymnasieskola\n\n2009 - 2011 (2 years)\n\n### Scandinavian Aviation Academy\n\n2009 - 2011 (2 years)\n",
+      "entities": [
+        {
+          "id": "https://exa.ai/library/person/placeholder",
+          "type": "person",
+          "version": 1,
+          "properties": {
+            "name": "Placeholder Person",
+            "firstName": "Placeholder",
+            "lastName": "Person",
+            "location": "Sweden",
+            "workHistory": [
+              {
+                "title": "Associate Director Customer Data & Insights",
+                "location": null,
+                "dates": {
+                  "from": "2026-02-01",
+                  "to": null
+                },
+                "company": {
+                  "id": "https://exa.ai/library/organization/0t9bgj23cns",
+                  "name": "Etraveli Group"
+                }
+              },
+              {
+                "title": "Co-founder",
+                "location": "Alnö",
+                "dates": {
+                  "from": "2020-05-01",
+                  "to": null
+                },
+                "company": {
+                  "id": "https://exa.ai/library/organization/ksqsx3r0wr0",
+                  "name": "Invisible Hand"
+                }
+              },
+              {
+                "title": "Head of Data & Analytics Northern Europe",
+                "location": null,
+                "dates": {
+                  "from": "2024-07-01",
+                  "to": "2026-02-01"
+                },
+                "company": {
+                  "id": "https://exa.ai/library/organization/g5g7vwtk6yc",
+                  "name": "IVC Evidensia"
+                }
+              },
+              {
+                "title": "Product Owner",
+                "location": null,
+                "dates": {
+                  "from": "2021-02-01",
+                  "to": "2024-07-01"
+                },
+                "company": {
+                  "id": "https://exa.ai/library/organization/f40qqzxkyjt",
+                  "name": "Evidensia Djursjukvård"
+                }
+              },
+              {
+                "title": "Head of Business Control IT & Digital",
+                "location": "Stockholm, Stockholm County, Sweden",
+                "dates": {
+                  "from": "2019-05-01",
+                  "to": "2021-02-01"
+                },
+                "company": {
+                  "id": "https://exa.ai/library/organization/zkbbj80jtwq",
+                  "name": "SAS - Scandinavian Airlines"
+                }
+              },
+              {
+                "title": "Business Controller",
+                "location": "Stockholm, Stockholm County, Sweden",
+                "dates": {
+                  "from": "2018-04-01",
+                  "to": "2019-05-01"
+                },
+                "company": {
+                  "id": "https://exa.ai/library/organization/zkbbj80jtwq",
+                  "name": "SAS - Scandinavian Airlines"
+                }
+              },
+              {
+                "title": "Business Analyst",
+                "location": "Helsinki, Uusimaa, Finland",
+                "dates": {
+                  "from": "2016-08-01",
+                  "to": "2018-03-01"
+                },
+                "company": {
+                  "id": null,
+                  "name": "Reddal"
+                }
+              },
+              {
+                "title": "Data Analyst",
+                "location": "Stockholm, Stockholm County, Sweden",
+                "dates": {
+                  "from": "2015-07-01",
+                  "to": "2016-07-01"
+                },
+                "company": {
+                  "id": null,
+                  "name": "Big Heart Sweden AB"
+                }
+              },
+              {
+                "title": "Teacher Assistant",
+                "location": "Helsinki, Uusimaa, Finland",
+                "dates": {
+                  "from": "2013-09-01",
+                  "to": "2016-03-01"
+                },
+                "company": {
+                  "id": "https://exa.ai/library/organization/nd7znbxg6cb",
+                  "name": "Hanken School of Economics"
+                }
+              }
+            ],
+            "educationHistory": [
+              {
+                "degree": null,
+                "dates": {
+                  "from": "2011",
+                  "to": "2016"
+                },
+                "institution": {
+                  "id": "https://exa.ai/library/organization/nd7znbxg6cb",
+                  "name": "Hanken School of Economics"
+                }
+              },
+              {
+                "degree": null,
+                "dates": {
+                  "from": "2009",
+                  "to": "2011"
+                },
+                "institution": {
+                  "id": null,
+                  "name": "Sandbacka Gymnasieskola"
+                }
+              },
+              {
+                "degree": null,
+                "dates": {
+                  "from": "2009",
+                  "to": "2011"
+                },
+                "institution": {
+                  "id": null,
+                  "name": "Scandinavian Aviation Academy"
+                }
+              }
+            ],
+            "research": null
+          }
+        }
+      ],
+      "author": "Placeholder Person"
+    },
+    {
+      "url": "https://linkedin.com/in/namesake-one",
+      "title": "Redacted namesake",
+      "_redacted": "third-party profile returned by the same live call; content removed, URL replaced"
+    },
+    {
+      "url": "https://linkedin.com/in/namesake-two-0a1b2c3d",
+      "title": "Redacted namesake",
+      "_redacted": "third-party profile returned by the same live call; content removed, URL replaced"
+    }
+  ],
+  "searchTime": 910,
+  "costDollars": {
+    "total": 0.007,
+    "search": {
+      "neural": 0.007
+    }
+  }
+}

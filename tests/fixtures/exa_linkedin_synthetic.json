@@ -1,0 +1,112 @@
+{
+  "_note": "SYNTHETIC — made-up person. Text uses the layouts Exa returned on 2026-12-04: single role '### <Title> - [<Company>](url) (Current)', grouped '### [<Company>](url)' + '#### <Title>' roles, date lines '<Mon YYYY> - Present (N) in <place>', education '### [<Institution>](url)' + optional '#### <Degree>'. Includes Exa-style company blurbs ('<Org> is a … company. … has N employees … Headquartered in …'), which must not become role descriptions.",
+  "requestId": "synthetic",
+  "results": [
+    {
+      "id": "https://www.linkedin.com/in/ada-example-1a2b3c4d",
+      "url": "https://www.linkedin.com/in/ada-example-1a2b3c4d",
+      "title": "Ada Example - Programme Lead at Example Foundation | LinkedIn",
+      "publishedDate": "2026-10-15T00:00:00.000Z",
+      "author": "Ada Example",
+      "text": "# Ada Example\nProgramme Lead at Example Foundation\nStockholm, Sweden\n\n## About\nI run grant programmes.\n\n## Experience\n### Programme Lead - [Example Foundation](https://www.linkedin.com/company/example-foundation) (Current)\nFeb 2024 - Present (2 years 10 months) in Stockholm, Sweden\nLead a team of four running a $5M grant programme.\nBuilt the evaluation framework now used across the foundation.\n\nExample Foundation is a Non-profit Organizations company. Example Foundation has 11-50 employees, founded in 2010. Headquartered in Stockholm, Sweden.\n\n### [Policy Lab](https://www.linkedin.com/company/policy-lab)\n#### Senior Research Analyst\nJun 2022 - Jan 2024 (1 year 7 months) in London, United Kingdom\nLed cost-effectiveness reviews of global health charities.\n\nPolicy Lab (PLB.ST) is an Think Tanks company. Policy Lab has 51-200 employees (+5% YoY). Headquartered in London, United Kingdom.\n\n#### Research Analyst\nMar 2020 - Jun 2022 (2 years 3 months) in London, United Kingdom\nWrote cost-effectiveness analyses for global health interventions.\n\n### Co-founder - Student Group - [Effective Giving Uppsala](https://www.linkedin.com/company/egu)\nNov 2016 - Nov 2019 (3 years) in Uppsala, Sweden\n\n## Education\n### [Stockholm University](https://www.linkedin.com/school/stockholm-university)\n#### MSc, Economics\n2018 - 2020 (2 years) in Stockholm, Sweden\n#### BSc, Economics\n2015 - 2018 (3 years) in Stockholm, Sweden\n\n### [Katedralskolan](https://www.linkedin.com/school/katedralskolan)\n2012 - 2015 (3 years) in Uppsala, Sweden\n\nKatedralskolan is a secondary school. Katedralskolan has 51-200 employees. Headquartered in Uppsala, Sweden.\n\n## Skills\nGrantmaking • Cost-effectiveness analysis • Stakeholder management • Grantmaking\n",
+      "entities": [
+        {
+          "id": "person-1",
+          "type": "person",
+          "version": 1,
+          "properties": {
+            "name": "Ada Example",
+            "location": "Stockholm, Sweden",
+            "workHistory": [
+              {
+                "title": "Programme Lead",
+                "location": "Stockholm, Sweden",
+                "dates": {
+                  "from": "2024-02-01",
+                  "to": null
+                },
+                "company": {
+                  "id": "c1",
+                  "name": "Example Foundation"
+                }
+              },
+              {
+                "title": "Senior Research Analyst",
+                "dates": {
+                  "from": "2022-06-01",
+                  "to": "2024-01-01"
+                },
+                "company": {
+                  "id": "c2",
+                  "name": "Policy Lab"
+                }
+              },
+              {
+                "title": "Research Analyst",
+                "dates": {
+                  "from": "2020-03-01",
+                  "to": "2022-06-01"
+                },
+                "company": {
+                  "id": "c2",
+                  "name": "Policy Lab"
+                }
+              },
+              {
+                "title": "Co-founder - Student Group",
+                "dates": {
+                  "from": "2016-11-01",
+                  "to": "2019-11-01"
+                },
+                "company": {
+                  "name": "Effective Giving Uppsala"
+                }
+              },
+              {
+                "title": null,
+                "dates": null,
+                "company": {
+                  "name": "Dropped Co"
+                }
+              }
+            ],
+            "educationHistory": [
+              {
+                "degree": "MSc, Economics",
+                "dates": {
+                  "from": "2018-09-01",
+                  "to": "2020-06-01"
+                },
+                "institution": {
+                  "id": "s1",
+                  "name": "Stockholm University"
+                }
+              },
+              {
+                "degree": "BSc, Economics",
+                "dates": {
+                  "from": "2015-09-01",
+                  "to": "2018-06-01"
+                },
+                "institution": {
+                  "id": "s1",
+                  "name": "Stockholm University"
+                }
+              },
+              {
+                "degree": null,
+                "dates": {
+                  "from": "2012",
+                  "to": "2015"
+                },
+                "institution": {
+                  "name": "Katedralskolan"
+                }
+              }
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}
