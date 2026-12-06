@@ -45,7 +45,7 @@ _write_verdicts copies into the verdict's rationale, so beta analysis can
 tell new-order scores from old (a pre-change batch drained later has no
 "order" key and stays untagged). Existing verdicts are NOT invalidated —
 jobs get the new order whenever they're next scored. Findings:
-claude/tier1-batch-noise-findings.md in the project.
+docs/tier1-batch-noise.md.
 
 Non-blocking via src.batch_poll.resume_or_submit, same as src/enrich_jobs.py
 — exhausting the poll budget returns status='pending', NEVER raises;
@@ -106,7 +106,7 @@ TIER1_MAX_PER_USER = 200
 # about keeping one Batches request's prompt a manageable size. A user's
 # TIER1_MAX_PER_USER candidates are split into ceil(200/40)=5 chunks at most,
 # in hashed order (_hashed_order), NOT similarity order. Measured 2026-12-06
-# (claude/tier1-batch-noise-findings.md in the project): chunks of 10 halve
+# (docs/tier1-batch-noise.md): chunks of 10 halve
 # the position effect but cost ~30% more and barely reduce swing; chunks of
 # 40 also occasionally skip a contiguous run mid-chunk (left unverdicted,
 # re-offered next run). Kept at 40 deliberately.
