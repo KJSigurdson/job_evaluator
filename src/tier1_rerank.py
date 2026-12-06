@@ -28,6 +28,25 @@ that character class. The user_id is never parsed back out of the
 custom_id: results are attributed via the batch's request-time manifest,
 keyed by custom_id (see _write_verdicts).
 
+Chunk ORDER (since 2026-12-06, "hashed-v1"): WHICH jobs reach Tier 1 is
+unchanged — the top TIER1_MAX_PER_USER by vector similarity — but before
+slicing into chunks each user's cards are re-sorted by
+sha256(f"{user_id}:{job_id}") (see _hashed_order). Chunking in similarity
+order put a user's strongest candidates all in chunk 0, and the batch-noise
+measurement found scores drift with position and with chunk company (the
+same job swinging ~14 points between orders, later positions scoring
+higher). Hashing spreads the strongest candidates across chunks while
+staying deterministic — the same user and jobs always give the same chunks,
+so runs stay reproducible and verdicts explainable. Nothing downstream
+assumes similarity order: the manifest, the retry prompts and every
+chunk_index come from the reordered lists, and the drainer/reprocess_staged
+only ever read the manifest. Each manifest entry carries "order", which
+_write_verdicts copies into the verdict's rationale, so beta analysis can
+tell new-order scores from old (a pre-change batch drained later has no
+"order" key and stays untagged). Existing verdicts are NOT invalidated —
+jobs get the new order whenever they're next scored. Findings:
+claude/tier1-batch-noise-findings.md in the project.
+
 Non-blocking via src.batch_poll.resume_or_submit, same as src/enrich_jobs.py
 — exhausting the poll budget returns status='pending', NEVER raises;
 src.pipeline_v2.run() stops before Tier 2/digest on that outcome, the same
@@ -51,6 +70,7 @@ INVALID on its next read instead.
 """
 from __future__ import annotations
 
+import hashlib
 import logging
 from datetime import datetime, timezone
 
@@ -84,8 +104,17 @@ TIER1_MAX_PER_USER = 200
 
 # Per-request job-card cap — unrelated to TIER1_MAX_PER_USER; this is purely
 # about keeping one Batches request's prompt a manageable size. A user's
-# TIER1_MAX_PER_USER candidates are split into ceil(200/40)=5 chunks at most.
+# TIER1_MAX_PER_USER candidates are split into ceil(200/40)=5 chunks at most,
+# in hashed order (_hashed_order), NOT similarity order. Measured 2026-12-06
+# (claude/tier1-batch-noise-findings.md in the project): chunks of 10 halve
+# the position effect but cost ~30% more and barely reduce swing; chunks of
+# 40 also occasionally skip a contiguous run mid-chunk (left unverdicted,
+# re-offered next run). Kept at 40 deliberately.
 _CHUNK_SIZE = 40
+
+# Tag stamped into each manifest entry and, from there, each verdict's
+# rationale (see _chunk_user_requests/_write_verdicts).
+_CHUNK_ORDER = "hashed-v1"
 
 # Same pricing caveat as src/enrich_jobs.py: VERIFY AGAINST
 # https://www.anthropic.com/pricing BEFORE TRUSTING estimated_cost_usd.
@@ -254,16 +283,29 @@ def _batch_request(custom_id: str, prompt: str) -> dict:
     }
 
 
+def _hashed_order(user_id: str, job_cards: list[dict]) -> list[dict]:
+    """*job_cards* sorted by sha256(f"{user_id}:{job_id}") (job_id as a
+    tiebreak) — deterministic, independent of input order, and uncorrelated
+    with vector similarity. See the module docstring's "Chunk ORDER"."""
+    return sorted(
+        job_cards,
+        key=lambda job: (hashlib.sha256(f"{user_id}:{job['id']}".encode()).hexdigest(), job["id"]),
+    )
+
+
 def _chunk_user_requests(user_requests: dict[str, dict]) -> dict[str, tuple[str, list[dict]]]:
     """user_requests: {user_id: {"profile", "gate_constraints", "job_cards"}}
     (job_cards: up to TIER1_MAX_PER_USER cards, already gate+vector-filtered
     and already excluding jobs with a valid verdict or an existing match —
     see src.pipeline_v2.py's Phase A). Returns {custom_id:
     (user_id, chunk_of_job_cards)} — flattening every user's chunks into one
-    namespace, ready to build one Batches request per entry."""
+    namespace, ready to build one Batches request per entry. Each user's
+    cards are chunked in _hashed_order, not the similarity order they
+    arrive in; everything downstream (manifest, prompts, retries) reads
+    these chunks, so nothing sees the similarity order."""
     chunks_by_custom_id: dict[str, tuple[str, list[dict]]] = {}
     for user_id, u in user_requests.items():
-        job_cards = u["job_cards"]
+        job_cards = _hashed_order(user_id, u["job_cards"])
         for idx in range(0, len(job_cards), _CHUNK_SIZE):
             chunk_index = idx // _CHUNK_SIZE
             custom_id = f"{user_id}_{chunk_index}"
@@ -288,6 +330,7 @@ def _build_manifest(chunks_by_custom_id: dict[str, tuple[str, list[dict]]], user
             "user_id": user_id,
             "profile_content_hash": user_requests[user_id].get("profile_content_hash"),
             "jobs": {job["id"]: job.get("enriched_at") for job in job_cards},
+            "order": _CHUNK_ORDER,
         }
         for custom_id, (user_id, job_cards) in chunks_by_custom_id.items()
     }
@@ -390,9 +433,12 @@ def _write_verdicts(client, scores_by_custom_id: dict[str, list[JobScore]], batc
             if key in payload_by_key:
                 duplicates.append((custom_id, score.job_id, payload_by_key[key]["score"], score.score))
                 continue
+            rationale = {"reason": score.reason} if score.reason else {}
+            if entry.get("order"):
+                rationale["order"] = entry["order"]
             payload_by_key[key] = {
                 "user_id": user_id, "job_id": score.job_id, "score": score.score,
-                "rationale": {"reason": score.reason} if score.reason else {},
+                "rationale": rationale,
                 "job_enriched_at": sent_jobs[score.job_id],
                 "profile_content_hash": entry.get("profile_content_hash"),
                 "batch_id": batch_id, "scored_at": now,

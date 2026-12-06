@@ -207,6 +207,78 @@ def test_chunk_user_requests_double_digit_chunk_index_is_a_valid_custom_id():
         validate_custom_id(custom_id)  # must not raise for ANY produced id
 
 
+# ---------------------------------------------------------------------------
+# Hashed chunk order ("hashed-v1"): same jobs reach Tier 1, but they're
+# chunked by sha256(f"{user_id}:{job_id}"), not similarity order.
+# ---------------------------------------------------------------------------
+
+def _similarity_sorted_request(n=200, user_id="u1"):
+    cards = [_job_card(f"job-{i:03d}") for i in range(n)]  # index 0 = most similar
+    return {user_id: {"profile": _profile(), "gate_constraints": {}, "job_cards": cards}}
+
+
+def _chunk_job_ids(chunks):
+    return {cid: [j["id"] for j in cards] for cid, (_, cards) in chunks.items()}
+
+
+def test_hashed_chunking_is_deterministic():
+    assert _chunk_job_ids(_chunk_user_requests(_similarity_sorted_request())) == \
+        _chunk_job_ids(_chunk_user_requests(_similarity_sorted_request()))
+
+
+def test_hashed_chunking_spreads_top_similarity_jobs_across_chunks():
+    chunks = _chunk_job_ids(_chunk_user_requests(_similarity_sorted_request(200)))
+    top40 = {f"job-{i:03d}" for i in range(40)}
+    assert set(chunks["u1_0"]) != top40
+    holding_top = {cid for cid, ids in chunks.items() if top40 & set(ids)}
+    assert len(holding_top) > 1
+
+
+def test_hashed_chunking_is_independent_of_input_order():
+    import random
+    forward = _similarity_sorted_request(120)
+    shuffled = _similarity_sorted_request(120)
+    random.Random(7).shuffle(shuffled["u1"]["job_cards"])
+    reversed_ = _similarity_sorted_request(120)
+    reversed_["u1"]["job_cards"].reverse()
+    expected = _chunk_job_ids(_chunk_user_requests(forward))
+    assert _chunk_job_ids(_chunk_user_requests(shuffled)) == expected
+    assert _chunk_job_ids(_chunk_user_requests(reversed_)) == expected
+
+
+def test_hashed_order_depends_on_user():
+    """Keyed on user_id too, so two users with the same candidates don't
+    share one fixed job order."""
+    a = _chunk_job_ids(_chunk_user_requests(_similarity_sorted_request(80, "u1")))
+    b = _chunk_job_ids(_chunk_user_requests(_similarity_sorted_request(80, "u2")))
+    assert a["u1_0"] != b["u2_0"]
+
+
+def test_hashed_chunking_keeps_every_job_exactly_once():
+    chunks = _chunk_job_ids(_chunk_user_requests(_similarity_sorted_request(185)))
+    all_ids = [j for ids in chunks.values() for j in ids]
+    assert sorted(all_ids) == [f"job-{i:03d}" for i in range(185)]
+    assert [len(chunks[f"u1_{i}"]) for i in range(5)] == [40, 40, 40, 40, 25]
+
+
+def test_hashed_chunking_custom_id_format_unchanged():
+    chunks = _chunk_user_requests(_similarity_sorted_request(200))
+    assert list(chunks) == [f"u1_{i}" for i in range(5)]
+    for custom_id in chunks:
+        validate_custom_id(custom_id)
+
+
+def test_manifest_and_prompts_follow_hashed_chunks():
+    """The manifest's job set per custom_id is exactly the reordered chunk,
+    so verdict attribution never assumes similarity order."""
+    user_requests = _similarity_sorted_request(80)
+    chunks = _chunk_user_requests(user_requests)
+    manifest = _build_manifest(chunks, user_requests)
+    for cid, (_, cards) in chunks.items():
+        assert list(manifest[cid]["jobs"]) == [c["id"] for c in cards]
+        assert manifest[cid]["order"] == "hashed-v1"
+
+
 def test_batch_request_uses_underscore_separator_not_colon():
     """The specific incident: f"{user_id}:{chunk_index}" (colon) made the
     WHOLE batch .create() call fail with a 400 invalid_request_error, not
@@ -243,7 +315,8 @@ def test_build_manifest_captures_job_enriched_at_and_profile_hash():
 
     manifest = _build_manifest(chunks, user_requests)
 
-    assert manifest == {"u1_0": {"user_id": "u1", "profile_content_hash": "hash-abc", "jobs": {"job-1": "t1", "job-2": "t2"}}}
+    assert manifest == {"u1_0": {"user_id": "u1", "profile_content_hash": "hash-abc",
+                                 "jobs": {"job-1": "t1", "job-2": "t2"}, "order": "hashed-v1"}}
 
 
 def test_build_manifest_namespaces_each_chunk_independently():
@@ -286,6 +359,30 @@ def test_write_verdicts_upserts_using_batch_manifest(fake_client):
     assert row["job_enriched_at"] == "2026-10-01T00:00:00+00:00"
     assert row["profile_content_hash"] == "hash-abc"
     assert row["batch_id"] == "batch_1"
+
+
+def test_write_verdicts_tags_order_from_manifest(fake_client):
+    entries = {"u1_0": {"user_id": "u1", "profile_content_hash": "h", "order": "hashed-v1",
+                        "jobs": {"job-1": "t", "job-2": "t"}}}
+    _seed_manifest(fake_client, "batch_1", entries=entries)
+
+    _write_verdicts(fake_client, {"u1_0": [_score("job-1", 80, "good fit"), _score("job-2", 10, "")]}, "batch_1")
+
+    rows = {r["job_id"]: r for r in fake_client.table("tier1_verdicts").rows}
+    assert rows["job-1"]["rationale"] == {"reason": "good fit", "order": "hashed-v1"}
+    assert rows["job-2"]["rationale"] == {"order": "hashed-v1"}
+
+
+def test_write_verdicts_leaves_pre_change_batches_untagged(fake_client):
+    """A batch submitted before hashed ordering (manifest has no "order") and
+    drained afterwards was scored in similarity order — it must not be
+    tagged hashed-v1."""
+    _seed_manifest(fake_client, "batch_old", jobs={"job-1": "t"})
+
+    _write_verdicts(fake_client, {"u1_0": [_score("job-1", 80, "good fit")]}, "batch_old")
+
+    [row] = fake_client.table("tier1_verdicts").rows
+    assert row["rationale"] == {"reason": "good fit"}
 
 
 def test_write_verdicts_ignores_current_jobs_table_entirely(fake_client):
@@ -694,7 +791,7 @@ def test_rerank_tier1_batch_records_batch_submission_and_retrieval(fake_client):
     assert submission["status"] == "retrieved"
     # The request-time manifest is persisted alongside the submission, not
     # derived at write time — see _build_manifest/record_batch_submitted.
-    assert submission["manifest"] == {"u1_0": {"user_id": "u1", "profile_content_hash": "hash-abc", "jobs": {"job-1": "2026-10-01T00:00:00+00:00"}}}
+    assert submission["manifest"] == {"u1_0": {"user_id": "u1", "profile_content_hash": "hash-abc", "jobs": {"job-1": "2026-10-01T00:00:00+00:00"}, "order": "hashed-v1"}}
 
 
 def test_rerank_tier1_batch_persists_raw_results_and_marks_processed(fake_client):
