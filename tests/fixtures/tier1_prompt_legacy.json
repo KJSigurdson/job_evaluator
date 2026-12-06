@@ -1,0 +1,67 @@
+{
+ "_note": "Built by the pre-cause_preferences src/tier1_rerank.py (commit 301067a). Migrated/no-row users must get exactly these strings.",
+ "profile": {
+  "location": "Stockholm, Sweden",
+  "seniority_level": "Senior",
+  "comp_needs": "Market rate",
+  "cause_priorities": "Global health, AI safety, Other: wild animal welfare",
+  "values_notes": "GWWC pledge",
+  "career_goals": "Lead a data team at a high-impact org",
+  "email_on_match": true,
+  "skills": "SQL, Python, forecasting",
+  "experience_inventory": "Work:\n- Head of Data — Example Org (2021-02–Present)",
+  "opportunity_types": [
+   "job"
+  ],
+  "open_to_part_time": null,
+  "hard_constraints": {
+   "location": {
+    "accept_fully_remote": true,
+    "accept_hybrid_in": [
+     "Stockholm"
+    ]
+   },
+   "seniority": {
+    "accept_levels": [
+     "mid",
+     "senior"
+    ]
+   }
+  }
+ },
+ "job_cards": [
+  {
+   "id": "11111111-0000-4000-8000-000000000001",
+   "title": "Data Lead",
+   "org": "Example Health",
+   "enrichment": {
+    "summary": "Lead analytics for a global health charity.",
+    "cause_area": [
+     "global health"
+    ],
+    "seniority": "senior",
+    "work_arrangement": {
+     "mode": "remote"
+    }
+   }
+  },
+  {
+   "id": "11111111-0000-4000-8000-000000000002",
+   "title": "Operations Manager",
+   "org": "Example Safety Lab",
+   "enrichment": {
+    "summary": "Run operations for an AI safety lab.",
+    "cause_area": [
+     "AI safety"
+    ],
+    "seniority": "mid",
+    "work_arrangement": {
+     "mode": "hybrid"
+    }
+   }
+  }
+ ],
+ "validation_error": "scores: field required",
+ "prompt": "Score each of the following job postings for fit against the candidate profile below, on a 0-100 scale.\n\nCANDIDATE PROFILE:\ncareer_goals: Lead a data team at a high-impact org\ncause_priorities: 'Global health, AI safety, Other: wild animal welfare'\nemail_on_match: true\nexperience_inventory: 'Work:\n\n  - Head of Data — Example Org (2021-02–Present)'\nhard_constraints:\n  location:\n    accept_fully_remote: true\n    accept_hybrid_in:\n    - Stockholm\n  seniority:\n    accept_levels:\n    - mid\n    - senior\nopen_to_part_time: null\nopportunity_types:\n- job\nskills: SQL, Python, forecasting\nvalues_notes: GWWC pledge\n\n\nCANDIDATE'S HARD GATE CONSTRAINTS (context only — read the instruction below before using this):\nlocation:\n  accept_fully_remote: true\n  accept_hybrid_in:\n  - Stockholm\nseniority:\n  accept_levels:\n  - mid\n  - senior\n\n\nIMPORTANT: every job listed below has ALREADY passed this candidate's hard location + seniority gate. Do NOT re-check, re-apply, or penalize a job for the constraints shown above — that decision is final and out of scope here. The constraints are included only so you can weigh SOFT mismatches the hard gate can't see: e.g. a hybrid role that technically matches an accepted city but implies more office days than the candidate likely wants, a timezone-overlap preference not captured as a hard rule, or a stated region that's adjacent to (but not exactly) the candidate's accepted list. Use these only to nudge a score up or down within an otherwise-qualified job — never to fail or zero-score a job solely for something the hard gate already let through.\n\nFor each job, return:\n  - job_id: copy exactly as given in that job's \"=== JOB ... ===\" header\n  - score: integer 0-100 — holistic fit considering cause alignment, role/skill match, seniority fit, and soft friction per the note above\n  - reason: one sentence explaining the score\n\nScore each job INDEPENDENTLY on its own merits — do not compare or rank jobs against each other, and do not let one job's presence affect another's score. Return exactly one entry per job listed below, no more, no fewer.\n\nJOBS (2):\n=== JOB 11111111-0000-4000-8000-000000000001 ===\njob_id: 11111111-0000-4000-8000-000000000001\ntitle: Data Lead\norg: Example Health\nsummary: Lead analytics for a global health charity.\nseniority: senior\ncause_area: ['global health']\nskill_tags: None\n\n=== JOB 11111111-0000-4000-8000-000000000002 ===\njob_id: 11111111-0000-4000-8000-000000000002\ntitle: Operations Manager\norg: Example Safety Lab\nsummary: Run operations for an AI safety lab.\nseniority: mid\ncause_area: ['AI safety']\nskill_tags: None",
+ "retry_prompt": "Score each of the following job postings for fit against the candidate profile below, on a 0-100 scale.\n\nCANDIDATE PROFILE:\ncareer_goals: Lead a data team at a high-impact org\ncause_priorities: 'Global health, AI safety, Other: wild animal welfare'\nemail_on_match: true\nexperience_inventory: 'Work:\n\n  - Head of Data — Example Org (2021-02–Present)'\nhard_constraints:\n  location:\n    accept_fully_remote: true\n    accept_hybrid_in:\n    - Stockholm\n  seniority:\n    accept_levels:\n    - mid\n    - senior\nopen_to_part_time: null\nopportunity_types:\n- job\nskills: SQL, Python, forecasting\nvalues_notes: GWWC pledge\n\n\nCANDIDATE'S HARD GATE CONSTRAINTS (context only — read the instruction below before using this):\nlocation:\n  accept_fully_remote: true\n  accept_hybrid_in:\n  - Stockholm\nseniority:\n  accept_levels:\n  - mid\n  - senior\n\n\nIMPORTANT: every job listed below has ALREADY passed this candidate's hard location + seniority gate. Do NOT re-check, re-apply, or penalize a job for the constraints shown above — that decision is final and out of scope here. The constraints are included only so you can weigh SOFT mismatches the hard gate can't see: e.g. a hybrid role that technically matches an accepted city but implies more office days than the candidate likely wants, a timezone-overlap preference not captured as a hard rule, or a stated region that's adjacent to (but not exactly) the candidate's accepted list. Use these only to nudge a score up or down within an otherwise-qualified job — never to fail or zero-score a job solely for something the hard gate already let through.\n\nFor each job, return:\n  - job_id: copy exactly as given in that job's \"=== JOB ... ===\" header\n  - score: integer 0-100 — holistic fit considering cause alignment, role/skill match, seniority fit, and soft friction per the note above\n  - reason: one sentence explaining the score\n\nScore each job INDEPENDENTLY on its own merits — do not compare or rank jobs against each other, and do not let one job's presence affect another's score. Return exactly one entry per job listed below, no more, no fewer.\n\nJOBS (2):\n=== JOB 11111111-0000-4000-8000-000000000001 ===\njob_id: 11111111-0000-4000-8000-000000000001\ntitle: Data Lead\norg: Example Health\nsummary: Lead analytics for a global health charity.\nseniority: senior\ncause_area: ['global health']\nskill_tags: None\n\n=== JOB 11111111-0000-4000-8000-000000000002 ===\njob_id: 11111111-0000-4000-8000-000000000002\ntitle: Operations Manager\norg: Example Safety Lab\nsummary: Run operations for an AI safety lab.\nseniority: mid\ncause_area: ['AI safety']\nskill_tags: None\n\nNOTE: A previous attempt at this task failed validation with the following error — correct it in this attempt:\nscores: field required"
+}

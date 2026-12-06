@@ -888,3 +888,27 @@ def test_rerank_tier1_batch_has_no_budget_seconds_override(fake_client):
         rerank_tier1_batch(
             fake_client, anthropic_client=object(), user_requests=_user_requests(), budget_seconds=900,
         )
+
+
+# ---------------------------------------------------------------------------
+# cause_rules (UserContext.apply_cause_rules) through the batch + retry path
+# ---------------------------------------------------------------------------
+
+def test_rerank_tier1_batch_cause_rules_per_user_round1_and_retry(fake_client):
+    requests = _user_requests(user_ids=("u1", "u2"))
+    requests["u1"]["cause_rules"] = True          # manual/quiz user
+    # u2: key absent -> default False (migrated / no row)
+    bad = _block({"scores": [{"job_id": "job-1", "score": 999, "reason": "bad"}]})
+    anthropic_client = _FakeAnthropicClient(rounds=[
+        [_FakeResultItem("u1_0", _FakeSucceededResult(bad)),
+         _FakeResultItem("u2_0", _FakeSucceededResult(bad))],
+        [_FakeResultItem("u1_0", _FakeSucceededResult(_block(_valid_output_dict()))),
+         _FakeResultItem("u2_0", _FakeSucceededResult(_block(_valid_output_dict())))],
+    ])
+    rerank_tier1_batch(fake_client, anthropic_client, user_requests=requests)
+
+    round1, retry = anthropic_client.messages.batches.created_batches
+    for batch in (round1, retry):
+        prompts = {r["custom_id"]: r["params"]["messages"][0]["content"] for r in batch}
+        assert "CAUSE PRIORITIES" in prompts["u1_0"]
+        assert "CAUSE PRIORITIES" not in prompts["u2_0"]

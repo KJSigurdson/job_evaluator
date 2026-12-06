@@ -119,13 +119,36 @@ def _job_card_text(job: dict) -> str:
     )
 
 
-def build_prompt(*, profile: dict, gate_constraints: dict, job_cards: list[dict]) -> str:
+# Only for users who set cause priorities themselves (cause_rules=True).
+_CAUSE_PRIORITIES_PARAGRAPH = (
+    "CAUSE PRIORITIES: the profile's cause_priorities may list ranked causes "
+    "with a share of weight. Cause fit is one factor alongside skills, "
+    "experience, seniority and practical constraints; it should move a score "
+    "moderately, not dominate it. Score cause alignment by how strongly the "
+    "job's cause areas match the higher-weighted causes. A cause on the "
+    "\"Never\" line counts against a job ONLY if every cause area the job is "
+    "tagged with is on that line. A job also tagged with a ranked cause is "
+    "scored on that ranked cause, without penalty for the never-tagged one. "
+    "Cause-agnostic roles (e.g. operations, finance or people roles at "
+    "multi-cause organisations) and jobs with no cause tag get no cause "
+    "penalty. Causes on the \"Not asked about yet (neutral)\" line are "
+    "neither a preference nor a mismatch: score a job in one of them as you "
+    "would a cause-agnostic role.\n\n"
+)
+
+
+def build_prompt(*, profile: dict, gate_constraints: dict, job_cards: list[dict], cause_rules: bool = False) -> str:
     """Pure/testable — no API call. profile: the UserContext.profile dict (same
     shape v1's Tier 1 prompt YAML-renders). gate_constraints:
     profile["hard_constraints"] — included as context only, per the explicit
     instruction below not to re-apply it. job_cards: dicts with at least
     id/title/org/enrichment — one CHUNK (at most _CHUNK_SIZE) of a user's
-    gate+vector survivors, not necessarily all of them."""
+    gate+vector survivors, not necessarily all of them.
+
+    cause_rules: UserContext.apply_cause_rules — True only for users who set
+    cause priorities themselves (manual/quiz cause_preferences row); adds the
+    CAUSE PRIORITIES paragraph. False builds the pre-cause_preferences prompt
+    byte for byte (pinned by tests/fixtures/tier1_prompt_legacy.json)."""
     profile_text = yaml.dump(_tier1_rerank_profile_view(profile), allow_unicode=True, default_flow_style=False)
     constraints_text = yaml.dump(gate_constraints, allow_unicode=True, default_flow_style=False)
     cards_text = "\n\n".join(f"=== JOB {job['id']} ===\n{_job_card_text(job)}" for job in job_cards)
@@ -148,6 +171,7 @@ def build_prompt(*, profile: dict, gate_constraints: dict, job_cards: list[dict]
         "the candidate's accepted list. Use these only to nudge a score up or "
         "down within an otherwise-qualified job — never to fail or zero-score "
         "a job solely for something the hard gate already let through.\n\n"
+        f"{_CAUSE_PRIORITIES_PARAGRAPH if cause_rules else ''}"
         "For each job, return:\n"
         "  - job_id: copy exactly as given in that job's \"=== JOB ... ===\" header\n"
         "  - score: integer 0-100 — holistic fit considering cause alignment, "
@@ -161,8 +185,10 @@ def build_prompt(*, profile: dict, gate_constraints: dict, job_cards: list[dict]
     )
 
 
-def build_retry_prompt(*, profile: dict, gate_constraints: dict, job_cards: list[dict], validation_error: str) -> str:
-    base = build_prompt(profile=profile, gate_constraints=gate_constraints, job_cards=job_cards)
+def build_retry_prompt(
+    *, profile: dict, gate_constraints: dict, job_cards: list[dict], validation_error: str, cause_rules: bool = False,
+) -> str:
+    base = build_prompt(profile=profile, gate_constraints=gate_constraints, job_cards=job_cards, cause_rules=cause_rules)
     return (
         f"{base}\n\n"
         "NOTE: A previous attempt at this task failed validation with the "
@@ -468,7 +494,8 @@ def rerank_tier1_batch(
     client, anthropic_client, *, user_requests: dict[str, dict],
     run_id: str | None = None, trigger: str | None = None,
 ) -> dict:
-    """user_requests: {user_id: {"profile", "gate_constraints", "job_cards"}}
+    """user_requests: {user_id: {"profile", "gate_constraints", "job_cards",
+    optional "cause_rules" (default False — see build_prompt)}}
     for every user with at least one unverdicted candidate this run (a user
     with zero is simply absent here — see module F in the Phase 2 spec: they
     skip Tier 1 cleanly and Tier 2 still runs from their existing verdicts).
@@ -494,6 +521,7 @@ def rerank_tier1_batch(
             profile=user_requests[user_id]["profile"],
             gate_constraints=user_requests[user_id]["gate_constraints"],
             job_cards=job_cards,
+            cause_rules=user_requests[user_id].get("cause_rules", False),
         ))
         for custom_id, (user_id, job_cards) in chunks_by_custom_id.items()
     ]
@@ -541,6 +569,7 @@ def rerank_tier1_batch(
                 gate_constraints=user_requests[chunks_by_custom_id[custom_id][0]]["gate_constraints"],
                 job_cards=chunks_by_custom_id[custom_id][1],
                 validation_error=error,
+                cause_rules=user_requests[chunks_by_custom_id[custom_id][0]].get("cause_rules", False),
             ))
             for custom_id, error in round1["parse_failures"].items()
         ]

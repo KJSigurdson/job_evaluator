@@ -4,6 +4,16 @@ rubric.yaml, now built from `profiles` + `scoring_weights` rows, enriched with
 structured CV rows where available: onboarding's `user_experience` /
 `user_education`, and the legacy `experiences` / `experience_achievements`).
 
+Cause priorities: `cause_preferences_current` (latest ranked, weighted
+cause_preferences row per user; labels from `cause_catalog`) is the source of
+truth ONLY for users who actively set priorities (source 'manual' or 'quiz').
+A 'migrated' row (the 2026-12-06 backfill) or no row keeps the LEGACY text
+from profiles.cause_areas / cause_areas_other (then free-text
+profiles.cause_priorities) — byte-identical to before, so those users are not
+re-embedded or re-scored; migrated rows are read only by the UI editor.
+UserContext.apply_cause_rules carries the choice. Nothing here writes any of
+these.
+
 A user is only processed if they have BOTH a `profiles` row and a `scoring_weights`
 row — scoring is impossible without weights, so a profile with no weights row is
 skipped (logged, not fatal). A user whose stored gate config (location_rule/
@@ -17,7 +27,7 @@ import json
 import logging
 
 from src.schemas import ExcludedUser, UserContext
-from src.supabase_client import fetch_all_in
+from src.supabase_client import fetch_all, fetch_all_in
 
 log = logging.getLogger(__name__)
 
@@ -136,8 +146,10 @@ def fetch_users(
 ) -> tuple[list[UserContext], list[ExcludedUser]]:
     """Fetch every user with a profile row and matching scoring_weights row.
 
-    only_user_id — scope every query (profiles, scoring_weights, experiences,
-    experience_achievements, user_experience, user_education) to a single user, for a one-off single-user run. When
+    only_user_id — scope every per-user query (profiles, scoring_weights,
+    experiences, experience_achievements, user_experience, user_education,
+    cause_preferences_current) to a single user, for a one-off single-user run.
+    cause_catalog (static labels) is always read whole. When
     set, that user is fetched regardless of archived_at — an explicit request
     overrides archived status, the same way only_user_id already overrides every
     other cron default.
@@ -171,6 +183,7 @@ def fetch_users(
     experiences_by_user, achievements_by_experience = _fetch_experiences(client, processed_ids, only_user_id)
     work_by_user = _fetch_rows_by_user(client, "user_experience", processed_ids, only_user_id)
     education_by_user = _fetch_rows_by_user(client, "user_education", processed_ids, only_user_id)
+    cause_prefs_by_user, cause_labels = _fetch_cause_preferences(client, only_user_id)
 
     users: list[UserContext] = []
     excluded: list[ExcludedUser] = []
@@ -187,12 +200,17 @@ def fetch_users(
                 achievements_by_experience,
                 user_experience=work_by_user.get(uid, []),
                 user_education=education_by_user.get(uid, []),
+                cause_preference=cause_prefs_by_user.get(uid),
+                cause_labels=cause_labels,
             )
         except GateConfigError as exc:
             excluded.append(ExcludedUser(user_id=exc.user_id, field=exc.field, reason=exc.reason))
             continue
         has_cv = _has_cv(prow, experiences_by_user.get(uid, []), work_by_user.get(uid, []), profile)
-        users.append(UserContext(user_id=uid, profile=profile, rubric=_build_rubric(wrow), has_cv=has_cv))
+        users.append(UserContext(
+            user_id=uid, profile=profile, rubric=_build_rubric(wrow), has_cv=has_cv,
+            apply_cause_rules=_uses_cause_preferences(cause_prefs_by_user.get(uid)),
+        ))
 
     log.info("Loaded %d user(s) with profile + weights", len(users))
     if excluded:
@@ -256,6 +274,36 @@ def _fetch_rows_by_user(
     return by_user
 
 
+def _fetch_cause_preferences(
+    client, only_user_id: str | None = None,
+) -> tuple[dict[str, dict], dict[str, str]]:
+    """(cause_preferences_current rows by user_id, cause_catalog id -> label).
+
+    The view holds one row per user, so it grows with registered users — read
+    through fetch_all (paginated), scoped by .eq for a single-user run. The
+    label dict is built in cause_catalog.sort_order order; _render_cause_
+    preferences uses that insertion order as its final tie-break."""
+    query = client.table("cause_preferences_current").select("*")
+    if only_user_id is not None:
+        query = query.eq("user_id", only_user_id)
+    pref_rows = fetch_all(query.order("user_id"))
+    catalog_rows = client.table("cause_catalog").select("*").execute().data or []
+    catalog_rows = sorted(catalog_rows, key=lambda r: (r.get("sort_order") is None, r.get("sort_order") or 0))
+    labels = {row["id"]: row.get("label") or row["id"] for row in catalog_rows}
+    return {row["user_id"]: row for row in pref_rows}, labels
+
+
+# cause_preferences sources that mean "the user actively set priorities".
+_ACTIVE_CAUSE_SOURCES = frozenset({"manual", "quiz"})
+
+
+def _uses_cause_preferences(pref_row: dict | None) -> bool:
+    """True iff this current row should drive cause_priorities + the Tier 1
+    CAUSE PRIORITIES paragraph: a manual or quiz row. A 'migrated' row (or
+    none) keeps the legacy text and the pre-change prompt."""
+    return pref_row is not None and pref_row.get("source") in _ACTIVE_CAUSE_SOURCES
+
+
 def _has_cv(prow: dict, experiences: list[dict], user_experience: list[dict], profile: dict) -> bool:
     """Matching eligibility: work experience from ANY source (user_experience
     rows, legacy `experiences` work rows, non-empty free-text profiles.experience)
@@ -287,6 +335,8 @@ def _build_profile(
     *,
     user_experience: list[dict] = (),
     user_education: list[dict] = (),
+    cause_preference: dict | None = None,
+    cause_labels: dict[str, str] | None = None,
 ) -> dict:
     """Map `profiles` + `scoring_weights` (+ `experiences`/`experience_achievements`)
     rows onto the shape gate.py / scoring.py / enrich.py expect.
@@ -316,10 +366,16 @@ def _build_profile(
     to free-text profiles.experience. "skills" prefers `experiences` skill-kind
     rows, else free-text profiles.skills (onboarding writes the latter).
 
-    "cause_priorities" (key name kept, so embedding/prompt consumers are
-    unchanged) is onboarding's profiles.cause_areas slugs rendered as labels,
-    with "other" replaced by "Other: {cause_areas_other}" — falling back to the
-    legacy free-text profiles.cause_priorities when both are empty.
+    "cause_priorities" (key name kept — profile_embed, Tier 1 and Tier 2 all
+    consume it) has this precedence:
+      1. a cause_preferences_current row with source 'manual' or 'quiz'
+         (cause_preference), rendered by _render_cause_preferences as a ranked
+         list with weight shares and a "Never:" line;
+      2. a 'migrated' row, or no row -> LEGACY profiles.cause_areas slugs
+         rendered as labels, "other" replaced by "Other: {cause_areas_other}"
+         (_render_causes) — byte-identical to the pre-cause_preferences text;
+      3. both empty -> the legacy free-text profiles.cause_priorities.
+    fetch_users sets UserContext.apply_cause_rules to match case 1.
 
     "email_on_match" is the opt-in flag pipeline.py checks before sending a match-
     digest email (src/notify.py) — normalised to a strict bool so a missing/null
@@ -349,7 +405,10 @@ def _build_profile(
         "location": prow.get("location"),
         "seniority_level": prow.get("seniority_level"),
         "comp_needs": prow.get("comp_needs"),
-        "cause_priorities": _render_causes(prow),
+        "cause_priorities": (
+            _render_cause_preferences(cause_preference, cause_labels or {})
+            if _uses_cause_preferences(cause_preference) else _render_causes(prow)
+        ),
         "values_notes": prow.get("values_notes"),
         "career_goals": prow.get("career_goals"),
         "email_on_match": bool(prow.get("email_on_match")),
@@ -509,6 +568,94 @@ def _render_causes(prow: dict) -> str | None:
     if labels:
         return ", ".join(labels)
     return prow.get("cause_priorities")
+
+
+_CAUSE_PREFERENCES_HEADER = "Ranked cause priorities (share of weight; equal numbers are ties):"
+_CAUSE_NEUTRAL_PREFIX = "Not asked about yet (neutral): "
+
+
+def _cause_label(cause: str, catalog_labels: dict[str, str], other_label: str | None) -> str:
+    if cause == "other":
+        # Free text: collapse newlines/runs of whitespace so a multi-line
+        # answer can't break the one-cause-per-line format.
+        other = " ".join((other_label or "").split())
+        return f"Other: {other}" if other else "Other"
+    if cause in catalog_labels:
+        return catalog_labels[cause]
+    return cause.replace("_", " ").strip().capitalize()
+
+
+def _largest_remainder_percentages(weights: list[float]) -> list[int]:
+    """Whole percentages summing to exactly 100 (largest-remainder method),
+    proportional to *weights* (normalised, so a sum slightly off 1 is fine).
+    Leftover points go to the largest fractional parts; ties go to the
+    earlier entry. All-zero/negative weights -> equal shares."""
+    if not weights:
+        return []
+    clean = [max(float(w or 0), 0.0) for w in weights]
+    total = sum(clean)
+    if total <= 0:
+        clean, total = [1.0] * len(weights), float(len(weights))
+    exact = [w / total * 100 for w in clean]
+    floors = [int(x) for x in exact]
+    leftover = 100 - sum(floors)
+    order = sorted(range(len(exact)), key=lambda i: (-(exact[i] - floors[i]), i))
+    for i in order[:leftover]:
+        floors[i] += 1
+    return floors
+
+
+def _render_cause_preferences(pref_row: dict, catalog_labels: dict[str, str]) -> str:
+    """A cause_preferences_current row as the cause_priorities text, e.g.
+
+        Ranked cause priorities (share of weight; equal numbers are ties):
+        1. Global health & development (50%)
+        1. Mental health & wellbeing (50%)
+        2. Animal welfare (17%)
+        Not asked about yet (neutral): Climate change, EA community building
+        Never: AI safety & governance, Nuclear security
+
+    ranking = [{cause, rank, weight}]: weighted items (weight > 0) are the
+    ranked lines, sorted by rank, then weight desc, then cause_catalog
+    sort_order (catalog_labels' insertion order); their ranks are renumbered
+    densely (1, 2, 3 … ties share a number) and their percentages are whole
+    numbers summing to exactly 100 (largest remainder). Weight-0 items are
+    NOT ranked lines: they go on one "Not asked about yet (neutral):" line
+    (catalog order) after the ranked lines — for any source, though only
+    migrated rows produce them (the causes added after the user signed up).
+    "other" renders as "Other: {other_label}" (whitespace collapsed). The
+    neutral and "Never:" (excluded, catalog order) lines are omitted when
+    empty; migrated rows never have a "Never:" line."""
+    order = {cause: i for i, cause in enumerate(catalog_labels)}
+    other_label = pref_row.get("other_label")
+    items = [e for e in (pref_row.get("ranking") or []) if isinstance(e, dict) and e.get("cause")]
+    entries = [e for e in items if float(e.get("weight") or 0) > 0]
+    neutral = sorted(
+        {e["cause"] for e in items if float(e.get("weight") or 0) <= 0},
+        key=lambda c: (order.get(c, len(order)), c),
+    )
+    entries.sort(key=lambda e: (
+        e.get("rank") if e.get("rank") is not None else float("inf"),
+        -float(e.get("weight") or 0),
+        order.get(e["cause"], len(order)),
+        e["cause"],
+    ))
+    pcts = _largest_remainder_percentages([e.get("weight") for e in entries])
+    dense_rank = {r: i for i, r in enumerate(sorted({e.get("rank") for e in entries},
+                                                    key=lambda r: (r is None, r or 0)), start=1)}
+    lines = [_CAUSE_PREFERENCES_HEADER]
+    for entry, pct in zip(entries, pcts):
+        label = _cause_label(entry["cause"], catalog_labels, other_label)
+        lines.append(f"{dense_rank[entry.get('rank')]}. {label} ({pct}%)")
+    if neutral:
+        lines.append(_CAUSE_NEUTRAL_PREFIX + ", ".join(_cause_label(c, catalog_labels, other_label) for c in neutral))
+    excluded = sorted(
+        (c for c in (pref_row.get("excluded") or []) if c),
+        key=lambda c: (order.get(c, len(order)), c),
+    )
+    if excluded:
+        lines.append("Never: " + ", ".join(_cause_label(c, catalog_labels, other_label) for c in excluded))
+    return "\n".join(lines)
 
 
 def _render_skills_text(experiences: list[dict]) -> str | None:

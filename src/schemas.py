@@ -120,6 +120,14 @@ class UserContext(BaseModel):
     # Required (no default) on purpose: a construction path that forgets it must
     # fail loudly, not silently match a user who has no CV.
     has_cv: bool
+    # True only when the user has ACTIVELY set cause priorities (their
+    # cause_preferences_current row has source 'manual' or 'quiz'): then
+    # profile["cause_priorities"] is the ranked rendering and the Tier 1 prompt
+    # carries the CAUSE PRIORITIES paragraph. False (migrated row or no row) =
+    # legacy text and the pre-cause_preferences prompt, byte for byte. Kept OUT
+    # of `profile` for the same reason as has_cv: the profile is dumped into
+    # the prompt.
+    apply_cause_rules: bool = False
 
 
 class ExcludedUser(BaseModel):

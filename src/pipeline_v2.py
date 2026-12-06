@@ -954,6 +954,9 @@ def run(
                     "profile": user.profile, "gate_constraints": user.profile["hard_constraints"],
                     "job_cards": prep_by_user[user.user_id]["job_cards"],
                     "profile_content_hash": prep_by_user[user.user_id]["profile_content_hash"],
+                    # manual/quiz cause_preferences only (user_store); False =
+                    # the pre-cause_preferences prompt, byte for byte
+                    "cause_rules": user.apply_cause_rules,
                 }
                 for user in users
                 if prep_by_user[user.user_id]["skipped"] is None and prep_by_user[user.user_id]["job_cards"]
