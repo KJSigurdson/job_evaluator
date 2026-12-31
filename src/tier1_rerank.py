@@ -78,6 +78,7 @@ import yaml
 from pydantic import ValidationError
 
 from src.batch_poll import DEFAULT_POLL_BUDGET_SECONDS, resume_or_submit, validate_custom_id
+from src.career_paths import has_paths
 from src.models.tier1_rerank import JobScore, Tier1RerankOutput
 from src.supabase_client import (
     chunked_upsert,
@@ -166,6 +167,28 @@ _CAUSE_PRIORITIES_PARAGRAPH = (
 )
 
 
+# Only for users who picked career paths in Goals (src/career_paths.py). Unlisted
+# paths are deliberately not mentioned per path: an explicit neutral line for
+# causes pulled scores down by 11-17 points (shadow comparison, 2026-12-06).
+_CAREER_PATHS_PARAGRAPH = (
+    "CAREER PATHS: career_paths_wanted and career_paths_not_for_me in the "
+    "profile are types of work the candidate chose themselves. They say what "
+    "the candidate wants to do NEXT; the experience and skills only show what "
+    "they have done. For each job, decide which type of work makes up most of "
+    "the role, from its duties rather than its title or cause area.\n"
+    "- Mostly a wanted type of work: if the candidate has relevant "
+    "experience, score as usual. If they have little direct experience of it, "
+    "judge them on transferable skills and do not mark the job down for the "
+    "missing experience alone, as long as its level is realistic for someone "
+    "moving into this work. A lower level than their current one is fine.\n"
+    "- Mostly a type of work that is not for them: score the job clearly "
+    "lower than its skills match would suggest, however well their experience "
+    "fits. A minor share of such work does not count against a job.\n"
+    "- Any other type of work: score the job exactly as you would without "
+    "this instruction. Not being on the wanted list is NOT a mismatch.\n\n"
+)
+
+
 def build_prompt(*, profile: dict, gate_constraints: dict, job_cards: list[dict], cause_rules: bool = False) -> str:
     """Pure/testable — no API call. profile: the UserContext.profile dict (same
     shape v1's Tier 1 prompt YAML-renders). gate_constraints:
@@ -177,7 +200,10 @@ def build_prompt(*, profile: dict, gate_constraints: dict, job_cards: list[dict]
     cause_rules: UserContext.apply_cause_rules — True only for users who set
     cause priorities themselves (manual/quiz cause_preferences row); adds the
     CAUSE PRIORITIES paragraph. False builds the pre-cause_preferences prompt
-    byte for byte (pinned by tests/fixtures/tier1_prompt_legacy.json)."""
+    byte for byte (pinned by tests/fixtures/tier1_prompt_legacy.json).
+
+    The CAREER PATHS paragraph is added when the profile carries path keys,
+    which only users who picked paths have."""
     profile_text = yaml.dump(_tier1_rerank_profile_view(profile), allow_unicode=True, default_flow_style=False)
     constraints_text = yaml.dump(gate_constraints, allow_unicode=True, default_flow_style=False)
     cards_text = "\n\n".join(f"=== JOB {job['id']} ===\n{_job_card_text(job)}" for job in job_cards)
@@ -201,6 +227,7 @@ def build_prompt(*, profile: dict, gate_constraints: dict, job_cards: list[dict]
         "down within an otherwise-qualified job — never to fail or zero-score "
         "a job solely for something the hard gate already let through.\n\n"
         f"{_CAUSE_PRIORITIES_PARAGRAPH if cause_rules else ''}"
+        f"{_CAREER_PATHS_PARAGRAPH if has_paths(profile) else ''}"
         "For each job, return:\n"
         "  - job_id: copy exactly as given in that job's \"=== JOB ... ===\" header\n"
         "  - score: integer 0-100 — holistic fit considering cause alignment, "
