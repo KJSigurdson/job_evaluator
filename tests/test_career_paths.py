@@ -110,6 +110,7 @@ def test_title_path():
     assert title_path("Program Manager") == "delivery"
     assert title_path("Monitoring and Evaluation Lead") == "data"
     assert title_path("Head of Finance") == "operations"
+    assert title_path("Office Manager") == "operations" and title_path("Chief Growth Officer") is None
     assert title_path("Wizard") is None and title_path(None) is None
 
 

@@ -72,7 +72,7 @@ TITLE_RULES: list[tuple[str, re.Pattern]] = [(path, re.compile(rx)) for path, rx
                    r"|designer|\bit\b"),
     ("community", r"community (?!health)|training|trainer|teacher|instructor|facilitat|events?\b|outreach"
                   r"|organi[sz]er|education|curriculum|volunteer|coach"),
-    ("operations", r"operations|financ|account|\bhr\b|people|human resources|talent|recruit|office|assistant"
+    ("operations", r"operations|financ|account|\bhr\b|people|human resources|talent|recruit|\boffice\b|assistant"
                    r"|administrat|logistic|supply|procure|compliance|\bcoo\b|payroll|audit"),
     ("delivery", r"program|project|physician|nurse|clinic|medical|veterinar|health|therap|field|implementation"),
 ]]
