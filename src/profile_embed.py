@@ -26,6 +26,7 @@ log = logging.getLogger(__name__)
 
 _SECTIONS = [
     ("Career goals", "career_goals"),
+    ("Type of work wanted", "career_paths_wanted"),
     ("Cause priorities", "cause_priorities"),
     ("Experience", "experience_inventory"),
     ("Skills", "skills"),
@@ -47,6 +48,17 @@ def build_embedding_text(profile: dict) -> str:
             continue
         parts.append(f"{label}: {value}")
     return "\n\n".join(parts)
+
+
+def profile_hash(profile: dict) -> str:
+    """profiles.profile_content_hash: the embedding text plus the paths marked
+    "Not for me". Those are left out of the embedding on purpose (naming a type
+    of work pulls the vector TOWARDS it, "not" included), but changing them must
+    still invalidate cached Tier 1 verdicts. Without them this is exactly
+    content_hash(build_embedding_text(profile)), as before."""
+    text = build_embedding_text(profile)
+    not_for_me = profile.get("career_paths_not_for_me")
+    return content_hash(f"{text}\n\nNot for me: {not_for_me}" if not_for_me else text)
 
 
 def backfill_profile_embeddings(client, *, only_user_id: str | None = None) -> dict:
@@ -86,7 +98,7 @@ def backfill_profile_embeddings(client, *, only_user_id: str | None = None) -> d
         if not text:
             skipped_empty += 1
             continue
-        text_hash = content_hash(text)
+        text_hash = profile_hash(user.profile)
         if existing_hashes.get(user.user_id) == text_hash:
             skipped_unchanged += 1
             continue

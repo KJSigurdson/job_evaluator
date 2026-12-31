@@ -110,6 +110,13 @@ src/
                                    # Extracurricular/Publications = experiences only; all empty -> profiles.experience.
                                    # profile["cause_priorities"] = cause_areas labels (+ "Other: {cause_areas_other}")
                                    # else legacy profiles.cause_priorities. UserContext.has_cv drives the no_cv skip
+  career_paths.py                 # path_preferences_current (Goals; tables created by the FRONT-END repo's migration
+                                   # 20261231090000_path_preferences.sql, applied) -> profile["career_paths_wanted"] /
+                                   # ["career_paths_not_for_me"]. Keys exist ONLY for users who picked paths, so everyone
+                                   # else's prompt/embedding/hash is byte-identical. Tier 1 adds its CAREER PATHS paragraph
+                                   # when a key is present. "Not for me" is in the profile hash but NEVER in the embedding
+                                   # text (naming a type of work pulls the vector towards it). Check wording changes with
+                                   # scripts/shadow_path_compare.py; keep its output out of git (public repo, user data)
 tests/
 supabase/migrations/              # SQL applied by hand via the Supabase dashboard (no Supabase CLI in this workflow)
 .github/workflows/daily.yml       # v1 step: if: false (disabled). v2 step: active, timeout-minutes: 350.

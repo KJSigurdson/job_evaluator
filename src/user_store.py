@@ -26,6 +26,7 @@ from __future__ import annotations
 import json
 import logging
 
+from src.career_paths import path_profile_fields
 from src.schemas import ExcludedUser, UserContext
 from src.supabase_client import fetch_all, fetch_all_in
 
@@ -148,7 +149,7 @@ def fetch_users(
 
     only_user_id — scope every per-user query (profiles, scoring_weights,
     experiences, experience_achievements, user_experience, user_education,
-    cause_preferences_current) to a single user, for a one-off single-user run.
+    cause_preferences_current, path_preferences_current) to a single user, for a one-off single-user run.
     cause_catalog (static labels) is always read whole. When
     set, that user is fetched regardless of archived_at — an explicit request
     overrides archived status, the same way only_user_id already overrides every
@@ -184,6 +185,7 @@ def fetch_users(
     work_by_user = _fetch_rows_by_user(client, "user_experience", processed_ids, only_user_id)
     education_by_user = _fetch_rows_by_user(client, "user_education", processed_ids, only_user_id)
     cause_prefs_by_user, cause_labels = _fetch_cause_preferences(client, only_user_id)
+    path_prefs_by_user = _fetch_path_preferences(client, only_user_id)
 
     users: list[UserContext] = []
     excluded: list[ExcludedUser] = []
@@ -202,6 +204,7 @@ def fetch_users(
                 user_education=education_by_user.get(uid, []),
                 cause_preference=cause_prefs_by_user.get(uid),
                 cause_labels=cause_labels,
+                path_preference=path_prefs_by_user.get(uid),
             )
         except GateConfigError as exc:
             excluded.append(ExcludedUser(user_id=exc.user_id, field=exc.field, reason=exc.reason))
@@ -293,6 +296,16 @@ def _fetch_cause_preferences(
     return {row["user_id"]: row for row in pref_rows}, labels
 
 
+def _fetch_path_preferences(client, only_user_id: str | None = None) -> dict[str, dict]:
+    """path_preferences_current rows (career paths, src/career_paths.py) by user_id.
+    One row per user, paginated like _fetch_cause_preferences. A failed read
+    raises: treating it as "no paths" would silently rescore those users."""
+    query = client.table("path_preferences_current").select("*")
+    if only_user_id is not None:
+        query = query.eq("user_id", only_user_id)
+    return {row["user_id"]: row for row in fetch_all(query.order("user_id"))}
+
+
 # cause_preferences sources that mean "the user actively set priorities".
 _ACTIVE_CAUSE_SOURCES = frozenset({"manual", "quiz"})
 
@@ -337,6 +350,7 @@ def _build_profile(
     user_education: list[dict] = (),
     cause_preference: dict | None = None,
     cause_labels: dict[str, str] | None = None,
+    path_preference: dict | None = None,
 ) -> dict:
     """Map `profiles` + `scoring_weights` (+ `experiences`/`experience_achievements`)
     rows onto the shape gate.py / scoring.py / enrich.py expect.
@@ -377,6 +391,10 @@ def _build_profile(
       3. both empty -> the legacy free-text profiles.cause_priorities.
     fetch_users sets UserContext.apply_cause_rules to match case 1.
 
+    "career_paths_wanted" / "career_paths_not_for_me" (src/career_paths.py) exist
+    ONLY for users who picked paths in Goals; Tier 1 adds its CAREER PATHS
+    paragraph when either is present.
+
     "email_on_match" is the opt-in flag pipeline.py checks before sending a match-
     digest email (src/notify.py) — normalised to a strict bool so a missing/null
     column defaults to no email, not an error.
@@ -411,6 +429,7 @@ def _build_profile(
         ),
         "values_notes": prow.get("values_notes"),
         "career_goals": prow.get("career_goals"),
+        **path_profile_fields(path_preference),
         "email_on_match": bool(prow.get("email_on_match")),
         "skills": skills_text if skills_text is not None else prow.get("skills"),
         "experience_inventory": experience_text if experience_text is not None else prow.get("experience"),
