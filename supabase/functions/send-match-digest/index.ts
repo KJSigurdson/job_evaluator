@@ -51,16 +51,9 @@ export function buildTags(isAdmin: boolean, arm: string | null | undefined) {
   ];
 }
 
-// Sender display name + reply-to. The address itself stays whatever the
-// MATCH_EMAIL_FROM secret holds (bare "a@b" or "Name <a@b>"); only the
-// display name is set here.
-export const SENDER_NAME = "True North";
+// Sender + reply-to. Set here, not in a secret: MATCH_EMAIL_FROM is no longer read.
+export const DIGEST_FROM = "True North Digest <digest@truenorthjobsearch.org>";
 export const REPLY_TO = "kalle@truenorthjobsearch.org";
-
-export function senderFrom(raw: string): string {
-  const m = raw.match(/<([^<>]+)>\s*$/);
-  return `${SENDER_NAME} <${(m ? m[1] : raw).trim()}>`;
-}
 
 Deno.serve(async (req) => {
   const reqId = crypto.randomUUID().slice(0, 8);
@@ -69,10 +62,9 @@ Deno.serve(async (req) => {
   const SUPABASE_URL = Deno.env.get("SUPABASE_URL")!;
   const SERVICE = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
   const RESEND_API_KEY = Deno.env.get("RESEND_API_KEY")!;
-  const FROM = Deno.env.get("MATCH_EMAIL_FROM")!;
   const SHARED = Deno.env.get("PIPELINE_SHARED_SECRET")!;
 
-  const missing = Object.entries({ SUPABASE_URL, SERVICE, RESEND_API_KEY, FROM, SHARED })
+  const missing = Object.entries({ SUPABASE_URL, SERVICE, RESEND_API_KEY, SHARED })
     .filter(([, v]) => !v).map(([k]) => k);
   if (missing.length) {
     console.error(`[${reqId}] missing secrets: ${missing.join(", ")}`);
@@ -149,7 +141,7 @@ Deno.serve(async (req) => {
       Authorization: `Bearer ${RESEND_API_KEY}`,
       "Content-Type": "application/json",
     },
-    body: JSON.stringify({ from: senderFrom(FROM), reply_to: REPLY_TO, to: email, subject, html, tags }),
+    body: JSON.stringify({ from: DIGEST_FROM, reply_to: REPLY_TO, to: email, subject, html, tags }),
   });
 
   if (!resp.ok) {

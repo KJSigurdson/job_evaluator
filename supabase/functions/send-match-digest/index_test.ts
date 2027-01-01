@@ -103,8 +103,7 @@ Deno.test("renderHtml: no summary renders no text block", () => {
   assert(!html.includes("Bullet one"));
 });
 
-Deno.test("senderFrom: 'True North' display name, address from MATCH_EMAIL_FROM unchanged", () => {
-  assertEquals(mod.senderFrom("noreply@truenorthjobsearch.org"), "True North <noreply@truenorthjobsearch.org>");
-  assertEquals(mod.senderFrom("Old Name <noreply@truenorthjobsearch.org>"), "True North <noreply@truenorthjobsearch.org>");
+Deno.test("sender: the digest has its own name and address, replies go to Kalle", () => {
+  assertEquals(mod.DIGEST_FROM, "True North Digest <digest@truenorthjobsearch.org>");
   assertEquals(mod.REPLY_TO, "kalle@truenorthjobsearch.org");
 });
