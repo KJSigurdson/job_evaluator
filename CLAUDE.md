@@ -110,6 +110,10 @@ src/
                                    # Extracurricular/Publications = experiences only; all empty -> profiles.experience.
                                    # profile["cause_priorities"] = cause_areas labels (+ "Other: {cause_areas_other}")
                                    # else legacy profiles.cause_priorities. UserContext.has_cv drives the no_cv skip
+                                   # Cause Compass "Rather not" answers (quiz rows only, cause_compass_runs.motivation)
+                                   # leave the ranked text and become profile["causes_rather_not"]: in the prompt and the
+                                   # profile hash, NEVER in the embedding. Check cause wording changes with
+                                   # scripts/shadow_cause_rules_compare.py; keep its output out of git
   career_paths.py                 # path_preferences_current (Goals; tables created by the FRONT-END repo's migration
                                    # 20261231090000_path_preferences.sql, applied) -> profile["career_paths_wanted"] /
                                    # ["career_paths_not_for_me"]. Keys exist ONLY for users who picked paths, so everyone
