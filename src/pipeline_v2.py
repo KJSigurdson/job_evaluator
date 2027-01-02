@@ -101,6 +101,7 @@ from src.notify import send_match_digest
 from src.profile_embed import backfill_profile_embeddings, build_embedding_text
 from src.quota_store import set_status
 from src.supabase_client import _chunk_values, fetch_all, fetch_all_in, get_client, insert_run_metrics
+from src.job_causes import org_cause_ids, rather_not_penalties
 from src.tier1_rerank import TIER1_MAX_PER_USER, fetch_valid_verdict_job_ids, rerank_tier1_batch
 from src.tier2_enrich import fetch_candidates as fetch_tier2_candidates
 from src.tier2_enrich import tier2_enrich as run_tier2_enrich
@@ -949,6 +950,7 @@ def run(
         # Skipped entirely in dry_run (never call Tier 1/Tier 2 — same gate
         # as before the Phase A/B/C split).
         if not dry_run:
+            org_ids = org_cause_ids(jobs_pool) if any(user.causes_rather_not for user in users) else {}
             tier1_user_requests = {
                 user.user_id: {
                     "profile": user.profile, "gate_constraints": user.profile["hard_constraints"],
@@ -957,6 +959,10 @@ def run(
                     # manual/quiz cause_preferences only (user_store); False =
                     # the pre-cause_preferences prompt, byte for byte
                     "cause_rules": user.apply_cause_rules,
+                    "score_penalties": rather_not_penalties(
+                        prep_by_user[user.user_id]["job_cards"], org_ids,
+                        rather_not=user.causes_rather_not, never=user.causes_never,
+                    ),
                 }
                 for user in users
                 if prep_by_user[user.user_id]["skipped"] is None and prep_by_user[user.user_id]["job_cards"]

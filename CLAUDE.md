@@ -111,9 +111,13 @@ src/
                                    # profile["cause_priorities"] = cause_areas labels (+ "Other: {cause_areas_other}")
                                    # else legacy profiles.cause_priorities. UserContext.has_cv drives the no_cv skip
                                    # Cause Compass "Rather not" answers (quiz rows only, cause_compass_runs.motivation)
-                                   # leave the ranked text and become profile["causes_rather_not"]: in the prompt and the
-                                   # profile hash, NEVER in the embedding. Check cause wording changes with
+                                   # go to UserContext.causes_rather_not, NEVER into the profile or prompt; see job_causes.py.
+                                   # Check cause wording changes with
                                    # scripts/shadow_cause_rules_compare.py; keep its output out of git
+  job_causes.py                   # job tags -> cause_catalog ids (untagged jobs take their org's causes) and the fixed
+                                   # -12 for jobs only in "Rather not" causes: computed at request time, stored in the
+                                   # batch manifest, taken off in tier1_rerank._write_verdicts (rationale keeps model_score).
+                                   # In code on purpose: told to take off 10-15 points, Haiku took off 25-55
   career_paths.py                 # path_preferences_current (Goals; tables created by the FRONT-END repo's migration
                                    # 20261231090000_path_preferences.sql, applied) -> profile["career_paths_wanted"] /
                                    # ["career_paths_not_for_me"]. Keys exist ONLY for users who picked paths, so everyone

@@ -5,15 +5,12 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from src.job_normalize import content_hash
-from src.profile_embed import build_embedding_text, profile_hash
 from src.tier1_rerank import build_prompt, build_retry_prompt
 from src.user_store import (
     _fetch_cause_preferences,
     _largest_remainder_percentages,
     _render_cause_preferences,
     _render_causes,
-    _render_causes_rather_not,
     fetch_users,
 )
 
@@ -259,50 +256,20 @@ RUN = {"id": "run-1", "user_id": "u1",
        "motivation": {"animal_welfare": "excited", "global_health": "open", "ai_safety": "rather"}}
 
 
-def test_quiz_rather_not_leaves_the_ranking_and_gets_its_own_key(fake_client):
-    _seed(fake_client, ["u1"], [dict(QUIZ_ROW)])
+def test_quiz_rather_not_reaches_the_user_context_but_not_the_profile(fake_client):
+    _seed(fake_client, ["u1"], [{**QUIZ_ROW, "excluded": ["nuclear_security"]}])
     fake_client.seed("cause_compass_runs", [RUN])
     [user], _ = fetch_users(fake_client)
-    assert user.profile["cause_priorities"] == "\n".join(
-        [HEADER, "1. Animal welfare (67%)", "2. Global health & development (33%)"])
-    assert user.profile["causes_rather_not"] == "AI safety & governance"
-    prompt = build_prompt(profile=user.profile, gate_constraints={}, job_cards=[], cause_rules=True)
-    assert "causes_rather_not: AI safety & governance" in prompt
-
-
-def test_rather_not_changes_the_hash_but_is_never_embedded(fake_client):
-    _seed(fake_client, ["u1"], [dict(QUIZ_ROW)])
-    fake_client.seed("cause_compass_runs", [RUN])
-    [user], _ = fetch_users(fake_client)
-    without = {k: v for k, v in user.profile.items() if k != "causes_rather_not"}
-    assert "AI safety" not in build_embedding_text(user.profile)
-    assert build_embedding_text(user.profile) == build_embedding_text(without)
-    assert profile_hash(user.profile) != profile_hash(without) == content_hash(build_embedding_text(without))
-
-
-def test_manual_rows_never_get_a_rather_not_key(fake_client):
-    # edited after the quiz: the run is still linked to the older quiz row, not to this one
-    _seed(fake_client, ["u1"], [{**QUIZ_ROW, "source": "manual"}])
-    fake_client.seed("cause_compass_runs", [RUN])
-    [user], _ = fetch_users(fake_client)
-    assert "causes_rather_not" not in user.profile
-    assert "AI safety & governance (10%)" in user.profile["cause_priorities"]
-
-
-def test_quiz_row_without_rather_not_answers_is_unchanged(fake_client):
-    _seed(fake_client, ["u1"], [dict(QUIZ_ROW)])
-    fake_client.seed("cause_compass_runs", [{**RUN, "motivation": {"ai_safety": "open"}}])
-    [user], _ = fetch_users(fake_client)
-    assert "causes_rather_not" not in user.profile
+    assert user.causes_rather_not == ["ai_safety"] and user.causes_never == ["nuclear_security"]
+    assert "rather" not in json.dumps(user.profile).lower()
     assert "3. AI safety & governance (10%)" in user.profile["cause_priorities"]
 
 
-def test_never_wins_over_rather_not_and_all_rather_not_leaves_no_header():
-    both = {**QUIZ_ROW, "rather_not": ["ai_safety", "nuclear_security"], "excluded": ["nuclear_security"]}
-    assert _render_causes_rather_not(both, LABELS) == "AI safety & governance"
-    assert _render_cause_preferences(both, LABELS).endswith("Never: Nuclear security")
-    everything = {**QUIZ_ROW, "rather_not": ["animal_welfare", "global_health", "ai_safety"]}
-    assert _render_cause_preferences(everything, LABELS) == ""
+def test_manual_rows_have_no_rather_not(fake_client):
+    _seed(fake_client, ["u1"], [{**QUIZ_ROW, "source": "manual"}])
+    fake_client.seed("cause_compass_runs", [RUN])
+    [user], _ = fetch_users(fake_client)
+    assert user.causes_rather_not == []
 
 
 # ---------------------------------------------------------------- Tier 1 prompt
@@ -317,12 +284,7 @@ PARAGRAPH = (
     "A low-weighted cause is a weak interest at most: never use it as a reason to raise a score. "
     "A cause on the \"Never\" line counts against a job ONLY if every cause area the job is tagged with "
     "is on that line. A job also tagged with a ranked cause is scored on that ranked cause, without "
-    "penalty for the never-tagged one. causes_rather_not, if present, lists causes the candidate said "
-    "they would rather not work on. If every cause area the job is tagged with is listed there or on the "
-    "\"Never\" line, score the job 10 to 15 points lower than you would for the same job in a cause they "
-    "have no opinion about; an exceptional fit can still score high. For this rule, ignore tags that name "
-    "a field or activity rather than a cause (e.g. philanthropy, research). "
-    "The type of work does not change a job's cause: an operations, finance, people or recruiting role at "
+    "penalty for the never-tagged one. The type of work does not change a job's cause: an operations, finance, people or recruiting role at "
     "an organisation working on one cause counts as that cause. Only roles at organisations working on "
     "several causes are cause-agnostic; those, and jobs with no cause tag, get no cause penalty. Causes on the "
     "\"Not asked about yet (neutral)\" line are neither a preference nor a mismatch: score a job "

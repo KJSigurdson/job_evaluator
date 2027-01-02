@@ -2,18 +2,19 @@
 "Rather not" change (1 Jan 2027).
 
 READ-ONLY against Supabase: writes no verdicts, matches or profiles. Calls Voyage
-(2 embeddings per user) and Anthropic synchronously (Haiku, the exact Tier 1
+(1 embedding per user) and Anthropic synchronously (Haiku, the exact Tier 1
 prompt), roughly $0.15 to $0.30 per user.
 
 Arms, per user who set cause priorities (manual or quiz):
-  before  the old CAUSE PRIORITIES paragraph, "Rather not" causes as low-ranked ones
-  after   what the pipeline builds now
+  before  the old CAUSE PRIORITIES paragraph, no "Rather not" penalty
+  after   what the pipeline does now: the new paragraph, then the fixed penalty
+          (src/job_causes.py). "Model only" is the change without the penalty.
 
-Jobs: the top 40 by similarity in either arm, plus the user's existing matches
+Jobs: the top 40 by similarity, plus the user's existing matches
 that are still open, so you can see what would have happened to those. Each arm is
 scored in two batch orders; a change smaller than the spread between them is noise.
 
-Targets (judgement calls): "rather not" -8 or lower; "top cause", "other ranked" and
+Targets (judgement calls): "rather not" between -20 and -8; "top cause", "other ranked" and
 "no cause" within +/-5. "never" should not rise.
 
 The report holds people's matches. This repository is public: keep --out outside it.
@@ -28,14 +29,14 @@ import random
 import statistics
 import sys
 
-from scripts.shadow_cause_compare import job_cause_ids, org_cause_ids
 from scripts.shadow_path_compare import title_path
+from src.job_causes import job_cause_ids, org_cause_ids, rather_not_penalties
 
 TOP = 40
 SHUFFLE_SEED = 7
 GROUPS = ["rather not", "never", "top cause", "other ranked", "no cause"]
 TARGETS = {
-    "rather not": lambda d: d <= -8,
+    "rather not": lambda d: -20 <= d <= -8,
     "never": lambda d: d <= 2,
     "top cause": lambda d: abs(d) <= 5,
     "other ranked": lambda d: abs(d) <= 5,
@@ -95,7 +96,7 @@ def main() -> None:
     from src.pipeline_v2 import _fetch_enriched_jobs_pool
     from src.profile_embed import build_embedding_text
     from src.supabase_client import get_client
-    from src.user_store import _fetch_cause_preferences, _render_cause_preferences, fetch_users
+    from src.user_store import _fetch_cause_preferences, fetch_users
 
     client, ac = get_client(), anthropic.Anthropic()
     pool = _fetch_enriched_jobs_pool(client)
@@ -130,38 +131,38 @@ def main() -> None:
             print(f"skip {uid}: no profile, or no cause priorities of their own", file=sys.stderr)
             continue
         user = users[0]
-        prefs, labels = _fetch_cause_preferences(client, uid)
-        pref = prefs[uid]
-        new = user.profile
-        old = {k: v for k, v in new.items() if k != "causes_rather_not"}
-        old["cause_priorities"] = _render_cause_preferences({**pref, "rather_not": []}, labels)
-
-        survivors, _ = gate_survivors_with_rejections(pool, new)
+        pref = _fetch_cause_preferences(client, uid)[0][uid]
+        profile = user.profile
+        survivors, _ = gate_survivors_with_rejections(pool, profile)
         by_id = {j["id"]: j for j in survivors}
-        ranked = [[r["id"] for r in vector_rerank(client, profile_embedding=v, candidate_job_ids=list(by_id), top_n=TOP)]
-                  for v in embed_texts([build_embedding_text(old), build_embedding_text(new)])]
+        [vector] = embed_texts([build_embedding_text(profile)])
+        ranked = [r["id"] for r in vector_rerank(client, profile_embedding=vector, candidate_job_ids=list(by_id), top_n=TOP)]
         matched = [i for i in fetch_matched_job_ids(client, uid) if i in by_id]
         cards_a = [{k: by_id[i][k] for k in ("id", "title", "org", "enrichment")}
-                   for i in dict.fromkeys(ranked[0] + ranked[1] + sorted(matched))]
+                   for i in dict.fromkeys(ranked + sorted(matched))]
         cards_b = cards_a[:]
         random.Random(SHUFFLE_SEED).shuffle(cards_b)
-        before = [score(old, c, OLD_PARAGRAPH) for c in (cards_a, cards_b)]
-        after = [score(new, c, new_paragraph) for c in (cards_a, cards_b)]
+        before = [score(profile, c, OLD_PARAGRAPH) for c in (cards_a, cards_b)]
+        after = [score(profile, c, new_paragraph) for c in (cards_a, cards_b)]
 
+        penalties = rather_not_penalties([by_id[c["id"]] for c in cards_a], org_ids,
+                                         rather_not=user.causes_rather_not, never=user.causes_never)
         threshold = math.ceil(user.rubric["threshold"] * 100)
         rows = []
         for card in cards_a:
             b, a = [s.get(card["id"]) for s in before], [s.get(card["id"]) for s in after]
             if None in b + a:
                 continue
+            model_only = statistics.mean(a) - statistics.mean(b)
+            a = [max(0, x - penalties.get(card["id"], 0)) for x in a]
             causes, _ = job_cause_ids(by_id[card["id"]], org_ids)
-            rows.append({**compare(b, a, threshold), "group": group_for(causes, pref),
+            rows.append({**compare(b, a, threshold), "model_only": model_only, "group": group_for(causes, pref),
                          "ops": title_path(card["title"]) == "operations", "matched": card["id"] in matched,
                          "title": card["title"], "org": card["org"]})
         report += [f"## User {uid[:8]} ({pref['source']}, minimum score {threshold})", "",
                    f"{len(rows)} jobs scored, {len(cards_a) - len(rows)} without a score in some pass.", "",
-                   "| Group | Jobs | Before | After | Change | Target | At or above minimum |",
-                   "|---|---:|---:|---:|---:|---|---|"]
+                   "| Group | Jobs | Before | After | Change | Model only | Target | At or above minimum |",
+                   "|---|---:|---:|---:|---:|---:|---|---|"]
         for g in GROUPS:
             for name, gr in ((g, [r for r in rows if r["group"] == g]),
                              (f"{g}, operations roles", [r for r in rows if r["group"] == g and r["ops"]])):
@@ -170,7 +171,8 @@ def main() -> None:
                 b, a = (statistics.mean(r[k] for r in gr) for k in ("before", "after"))
                 verdict = ("met" if TARGETS[g](a - b) else "CHECK") if name == g else ""
                 n_before, n_after = (sum(r[k] >= threshold for r in gr) for k in ("before", "after"))
-                report.append(f"| {name} | {len(gr)} | {b:.0f} | {a:.0f} | {a - b:+.1f} | {verdict} | "
+                report.append(f"| {name} | {len(gr)} | {b:.0f} | {a:.0f} | {a - b:+.1f} | "
+                              f"{statistics.mean(r['model_only'] for r in gr):+.1f} | {verdict} | "
                               f"{n_before} -> {n_after} |")
         report += ["", "| Before | After | Change | Minimum score | Group | Matched already | Job |",
                    "|---:|---:|---:|---|---|---|---|"]

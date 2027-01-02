@@ -161,13 +161,6 @@ _CAUSE_PRIORITIES_PARAGRAPH = (
     "\"Never\" line counts against a job ONLY if every cause area the job is "
     "tagged with is on that line. A job also tagged with a ranked cause is "
     "scored on that ranked cause, without penalty for the never-tagged one. "
-    "causes_rather_not, if present, lists causes the candidate said they would "
-    "rather not work on. If every cause area the job is tagged with is listed "
-    "there or on the \"Never\" line, score the job 10 to 15 points lower than "
-    "you would for the same job in a cause they have no opinion about; an "
-    "exceptional fit can still score high. For this rule, ignore tags that "
-    "name a field or activity rather than a cause (e.g. philanthropy, "
-    "research). "
     "The type of work does not change a job's cause: an operations, finance, "
     "people or recruiting role at an organisation working on one cause counts "
     "as that cause. Only roles at organisations working on several causes are "
@@ -369,9 +362,18 @@ def _build_manifest(chunks_by_custom_id: dict[str, tuple[str, list[dict]]], user
             "profile_content_hash": user_requests[user_id].get("profile_content_hash"),
             "jobs": {job["id"]: job.get("enriched_at") for job in job_cards},
             "order": _CHUNK_ORDER,
+            **_manifest_penalties(user_requests[user_id].get("score_penalties"), job_cards),
         }
         for custom_id, (user_id, job_cards) in chunks_by_custom_id.items()
     }
+
+
+def _manifest_penalties(penalties: dict[str, int] | None, job_cards: list[dict]) -> dict:
+    """{"score_penalties": {job_id: points}} for this chunk, or {} when none
+    apply. In the manifest so a batch applied later by the drainer gets the
+    penalties that held when it was sent (src/job_causes.py)."""
+    chunk = {job["id"]: penalties[job["id"]] for job in job_cards if job["id"] in penalties} if penalties else {}
+    return {"score_penalties": chunk} if chunk else {}
 
 
 def _process_chunk_results(results: dict) -> dict:
@@ -474,8 +476,14 @@ def _write_verdicts(client, scores_by_custom_id: dict[str, list[JobScore]], batc
             rationale = {"reason": score.reason} if score.reason else {}
             if entry.get("order"):
                 rationale["order"] = entry["order"]
+            final_score = score.score
+            penalty = (entry.get("score_penalties") or {}).get(score.job_id)
+            if penalty:
+                final_score = max(0, score.score - penalty)
+                rationale["model_score"] = score.score
+                rationale["rather_not_penalty"] = penalty
             payload_by_key[key] = {
-                "user_id": user_id, "job_id": score.job_id, "score": score.score,
+                "user_id": user_id, "job_id": score.job_id, "score": final_score,
                 "rationale": rationale,
                 "job_enriched_at": sent_jobs[score.job_id],
                 "profile_content_hash": entry.get("profile_content_hash"),
@@ -579,7 +587,8 @@ def rerank_tier1_batch(
     run_id: str | None = None, trigger: str | None = None,
 ) -> dict:
     """user_requests: {user_id: {"profile", "gate_constraints", "job_cards",
-    optional "cause_rules" (default False — see build_prompt)}}
+    optional "cause_rules" (default False — see build_prompt), optional
+    "score_penalties" ({job_id: points}, taken off in _write_verdicts)}}
     for every user with at least one unverdicted candidate this run (a user
     with zero is simply absent here — see module F in the Phase 2 spec: they
     skip Tier 1 cleanly and Tier 2 still runs from their existing verdicts).

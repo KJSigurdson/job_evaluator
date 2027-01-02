@@ -52,16 +52,13 @@ def build_embedding_text(profile: dict) -> str:
 
 def profile_hash(profile: dict) -> str:
     """profiles.profile_content_hash: the embedding text plus the paths marked
-    "Not for me" and the causes answered "Rather not". Those are left out of the
-    embedding on purpose (naming something pulls the vector TOWARDS it, "not"
-    included), but changing them must still invalidate cached Tier 1 verdicts.
-    Without them this is exactly content_hash(build_embedding_text(profile)),
-    as before."""
+    "Not for me". Those are left out of the embedding on purpose (naming a type
+    of work pulls the vector TOWARDS it, "not" included), but changing them must
+    still invalidate cached Tier 1 verdicts. Without them this is exactly
+    content_hash(build_embedding_text(profile)), as before."""
     text = build_embedding_text(profile)
-    for label, key in (("Not for me", "career_paths_not_for_me"), ("Causes rather not", "causes_rather_not")):
-        if profile.get(key):
-            text += f"\n\n{label}: {profile[key]}"
-    return content_hash(text)
+    not_for_me = profile.get("career_paths_not_for_me")
+    return content_hash(f"{text}\n\nNot for me: {not_for_me}" if not_for_me else text)
 
 
 def backfill_profile_embeddings(client, *, only_user_id: str | None = None) -> dict:

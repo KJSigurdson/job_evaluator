@@ -128,6 +128,11 @@ class UserContext(BaseModel):
     # of `profile` for the same reason as has_cv: the profile is dumped into
     # the prompt.
     apply_cause_rules: bool = False
+    # Cause ids answered "Rather not" in the Cause Compass (quiz rows only) and
+    # ids marked Never, for job_causes.rather_not_penalties. Also kept out of
+    # `profile`: the penalty is applied in code, the model is not told about it.
+    causes_rather_not: list[str] = Field(default_factory=list)
+    causes_never: list[str] = Field(default_factory=list)
 
 
 class ExcludedUser(BaseModel):

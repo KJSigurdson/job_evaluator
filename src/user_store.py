@@ -213,6 +213,8 @@ def fetch_users(
         users.append(UserContext(
             user_id=uid, profile=profile, rubric=_build_rubric(wrow), has_cv=has_cv,
             apply_cause_rules=_uses_cause_preferences(cause_prefs_by_user.get(uid)),
+            causes_rather_not=(cause_prefs_by_user.get(uid) or {}).get("rather_not") or [],
+            causes_never=(cause_prefs_by_user.get(uid) or {}).get("excluded") or [],
         ))
 
     log.info("Loaded %d user(s) with profile + weights", len(users))
@@ -300,10 +302,10 @@ def _fetch_cause_preferences(
 def _attach_rather_not(client, pref_rows: list[dict]) -> None:
     """Sets row["rather_not"] on quiz rows: the causes the user answered
     "Rather not" to in the Cause Compass (cause_compass_runs.motivation). The
-    saved ranking only shows them as low-ranked causes, which Tier 1 read as a
-    weak preference FOR them. Manual and migrated rows have no such answer. A
-    failed read raises, like the path read: carrying on without the answers
-    would silently rescore those users."""
+    saved ranking only shows them as low-ranked causes, so the answer itself is
+    needed for the penalty in src/job_causes.py. Manual and migrated rows have no
+    such answer. A failed read raises: carrying on would store scores without
+    the penalty."""
     quiz_rows = [r for r in pref_rows if r.get("source") == "quiz" and r.get("quiz_run_id")]
     if not quiz_rows:
         return
@@ -436,8 +438,6 @@ def _build_profile(
         user_experience=user_experience, user_education=user_education,
     )
     skills_text = _render_skills_text(experiences)
-    uses_cause_preferences = _uses_cause_preferences(cause_preference)
-    rather_not = _render_causes_rather_not(cause_preference, cause_labels or {}) if uses_cause_preferences else None
 
     return {
         "location": prow.get("location"),
@@ -445,10 +445,8 @@ def _build_profile(
         "comp_needs": prow.get("comp_needs"),
         "cause_priorities": (
             _render_cause_preferences(cause_preference, cause_labels or {})
-            if uses_cause_preferences else _render_causes(prow)
+            if _uses_cause_preferences(cause_preference) else _render_causes(prow)
         ),
-        # Key only when there is one, so everyone else's prompt and hash stay byte-identical.
-        **({"causes_rather_not": rather_not} if rather_not else {}),
         "values_notes": prow.get("values_notes"),
         "career_goals": prow.get("career_goals"),
         **path_profile_fields(path_preference),
@@ -666,14 +664,10 @@ def _render_cause_preferences(pref_row: dict, catalog_labels: dict[str, str]) ->
     migrated rows produce them (the causes added after the user signed up).
     "other" renders as "Other: {other_label}" (whitespace collapsed). The
     neutral and "Never:" (excluded, catalog order) lines are omitted when
-    empty; migrated rows never have a "Never:" line. Causes in "rather_not"
-    (quiz rows, _attach_rather_not) are left out here and the other percentages
-    add up to 100 without them; see _render_causes_rather_not."""
+    empty; migrated rows never have a "Never:" line."""
     order = {cause: i for i, cause in enumerate(catalog_labels)}
     other_label = pref_row.get("other_label")
-    rather_not = set(pref_row.get("rather_not") or [])
-    items = [e for e in (pref_row.get("ranking") or [])
-             if isinstance(e, dict) and e.get("cause") and e["cause"] not in rather_not]
+    items = [e for e in (pref_row.get("ranking") or []) if isinstance(e, dict) and e.get("cause")]
     entries = [e for e in items if float(e.get("weight") or 0) > 0]
     neutral = sorted(
         {e["cause"] for e in items if float(e.get("weight") or 0) <= 0},
@@ -688,7 +682,7 @@ def _render_cause_preferences(pref_row: dict, catalog_labels: dict[str, str]) ->
     pcts = _largest_remainder_percentages([e.get("weight") for e in entries])
     dense_rank = {r: i for i, r in enumerate(sorted({e.get("rank") for e in entries},
                                                     key=lambda r: (r is None, r or 0)), start=1)}
-    lines = [_CAUSE_PREFERENCES_HEADER] if entries else []
+    lines = [_CAUSE_PREFERENCES_HEADER]
     for entry, pct in zip(entries, pcts):
         label = _cause_label(entry["cause"], catalog_labels, other_label)
         lines.append(f"{dense_rank[entry.get('rank')]}. {label} ({pct}%)")
@@ -701,17 +695,6 @@ def _render_cause_preferences(pref_row: dict, catalog_labels: dict[str, str]) ->
     if excluded:
         lines.append("Never: " + ", ".join(_cause_label(c, catalog_labels, other_label) for c in excluded))
     return "\n".join(lines)
-
-
-def _render_causes_rather_not(pref_row: dict, catalog_labels: dict[str, str]) -> str | None:
-    """profile["causes_rather_not"], e.g. "AI safety & governance, Nuclear
-    security" (catalog order), or None. "Never" wins if a cause is in both."""
-    order = {cause: i for i, cause in enumerate(catalog_labels)}
-    causes = set(pref_row.get("rather_not") or []) - set(pref_row.get("excluded") or [])
-    return ", ".join(
-        _cause_label(c, catalog_labels, pref_row.get("other_label"))
-        for c in sorted(causes, key=lambda c: (order.get(c, len(order)), c))
-    ) or None
 
 
 def _render_skills_text(experiences: list[dict]) -> str | None:

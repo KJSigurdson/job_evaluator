@@ -1,4 +1,4 @@
-from scripts.shadow_cause_rules_compare import OLD_PARAGRAPH, compare, group_for
+from scripts.shadow_cause_rules_compare import OLD_PARAGRAPH, TARGETS, compare, group_for
 from src.tier1_rerank import _CAUSE_PRIORITIES_PARAGRAPH
 
 PREF = {"ranking": [{"cause": "animal_welfare", "rank": 1, "weight": 0.6}, {"cause": "global_health", "rank": 2, "weight": 0.3},
@@ -20,6 +20,7 @@ def test_compare_marks_noise_and_the_minimum_score():
     assert compare([70, 80], [72, 74], 75)["noise"] is True
 
 
-def test_the_two_arms_use_different_paragraphs():
+def test_the_two_arms_use_different_paragraphs_and_the_target_has_two_sides():
     assert OLD_PARAGRAPH != _CAUSE_PRIORITIES_PARAGRAPH
-    assert "causes_rather_not" not in OLD_PARAGRAPH and "causes_rather_not" in _CAUSE_PRIORITIES_PARAGRAPH
+    assert "rather not" not in _CAUSE_PRIORITIES_PARAGRAPH.lower()   # the penalty is in code, not in the prompt
+    assert TARGETS["rather not"](-12) and not TARGETS["rather not"](-33) and not TARGETS["rather not"](-2)
