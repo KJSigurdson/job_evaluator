@@ -248,6 +248,30 @@ def test_fetch_users_only_user_id_scopes_cause_preferences(fake_client):
     assert sorted(prefs_all) == ["u1", "u2"]
 
 
+# ---------------------------------------------------------------- "Rather not" answers (quiz rows)
+
+QUIZ_ROW = {"user_id": "u1", "source": "quiz", "quiz_run_id": "run-1", "excluded": [], "other_label": None,
+            "ranking": [_r("animal_welfare", 1, 0.6), _r("global_health", 2, 0.3), _r("ai_safety", 3, 0.1)]}
+RUN = {"id": "run-1", "user_id": "u1",
+       "motivation": {"animal_welfare": "excited", "global_health": "open", "ai_safety": "rather"}}
+
+
+def test_quiz_rather_not_reaches_the_user_context_but_not_the_profile(fake_client):
+    _seed(fake_client, ["u1"], [{**QUIZ_ROW, "excluded": ["nuclear_security"]}])
+    fake_client.seed("cause_compass_runs", [RUN])
+    [user], _ = fetch_users(fake_client)
+    assert user.causes_rather_not == ["ai_safety"] and user.causes_never == ["nuclear_security"]
+    assert "rather" not in json.dumps(user.profile).lower()
+    assert "3. AI safety & governance (10%)" in user.profile["cause_priorities"]
+
+
+def test_manual_rows_have_no_rather_not(fake_client):
+    _seed(fake_client, ["u1"], [{**QUIZ_ROW, "source": "manual"}])
+    fake_client.seed("cause_compass_runs", [RUN])
+    [user], _ = fetch_users(fake_client)
+    assert user.causes_rather_not == []
+
+
 # ---------------------------------------------------------------- Tier 1 prompt
 
 LEGACY = json.loads((Path(__file__).parent / "fixtures" / "tier1_prompt_legacy.json").read_text())
@@ -257,10 +281,12 @@ PARAGRAPH = (
     "Cause fit is one factor alongside skills, experience, seniority and practical constraints; it should "
     "move a score moderately, not dominate it. "
     "Score cause alignment by how strongly the job's cause areas match the higher-weighted causes. "
+    "A low-weighted cause is a weak interest at most: never use it as a reason to raise a score. "
     "A cause on the \"Never\" line counts against a job ONLY if every cause area the job is tagged with "
     "is on that line. A job also tagged with a ranked cause is scored on that ranked cause, without "
-    "penalty for the never-tagged one. Cause-agnostic roles (e.g. operations, finance or people roles "
-    "at multi-cause organisations) and jobs with no cause tag get no cause penalty. Causes on the "
+    "penalty for the never-tagged one. The type of work does not change a job's cause: an operations, finance, people or recruiting role at "
+    "an organisation working on one cause counts as that cause. Only roles at organisations working on "
+    "several causes are cause-agnostic; those, and jobs with no cause tag, get no cause penalty. Causes on the "
     "\"Not asked about yet (neutral)\" line are neither a preference nor a mismatch: score a job "
     "in one of them as you would a cause-agnostic role."
 )

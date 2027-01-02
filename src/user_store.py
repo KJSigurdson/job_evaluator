@@ -213,6 +213,8 @@ def fetch_users(
         users.append(UserContext(
             user_id=uid, profile=profile, rubric=_build_rubric(wrow), has_cv=has_cv,
             apply_cause_rules=_uses_cause_preferences(cause_prefs_by_user.get(uid)),
+            causes_rather_not=(cause_prefs_by_user.get(uid) or {}).get("rather_not") or [],
+            causes_never=(cause_prefs_by_user.get(uid) or {}).get("excluded") or [],
         ))
 
     log.info("Loaded %d user(s) with profile + weights", len(users))
@@ -293,7 +295,25 @@ def _fetch_cause_preferences(
     catalog_rows = client.table("cause_catalog").select("*").execute().data or []
     catalog_rows = sorted(catalog_rows, key=lambda r: (r.get("sort_order") is None, r.get("sort_order") or 0))
     labels = {row["id"]: row.get("label") or row["id"] for row in catalog_rows}
+    _attach_rather_not(client, pref_rows)
     return {row["user_id"]: row for row in pref_rows}, labels
+
+
+def _attach_rather_not(client, pref_rows: list[dict]) -> None:
+    """Sets row["rather_not"] on quiz rows: the causes the user answered
+    "Rather not" to in the Cause Compass (cause_compass_runs.motivation). The
+    saved ranking only shows them as low-ranked causes, so the answer itself is
+    needed for the penalty in src/job_causes.py. Manual and migrated rows have no
+    such answer. A failed read raises: carrying on would store scores without
+    the penalty."""
+    quiz_rows = [r for r in pref_rows if r.get("source") == "quiz" and r.get("quiz_run_id")]
+    if not quiz_rows:
+        return
+    runs = fetch_all_in(client.table("cause_compass_runs"), "id", sorted({r["quiz_run_id"] for r in quiz_rows}))
+    motivation = {run["id"]: run.get("motivation") or {} for run in runs}
+    for row in quiz_rows:
+        answers = motivation.get(row["quiz_run_id"], {})
+        row["rather_not"] = [cause for cause, answer in answers.items() if answer == "rather"]
 
 
 def _fetch_path_preferences(client, only_user_id: str | None = None) -> dict[str, dict]:
